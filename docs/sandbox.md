@@ -12,9 +12,9 @@ Nothing consumes this repository. Do not install its "plugin" in a Jellyfin serv
 The sandbox plays both roles that release-helper serves:
 
 - a plugin repository: `plugin/` holds a fixture plugin descriptor and a fixture assembly, and
-  `version.txt` the version of the next release;
-- a plugin catalog: `catalog/manifest.json` and `catalog/plugins.json` are the manifest and the
-  allowlist that release-helper's catalog action reads and extends.
+  `version.txt` the version of the last merged release PR;
+- a plugin catalog: `catalog/manifest.json` is the manifest and `catalog/plugins.json` the allowlist.
+  release-helper's catalog action reads the allowlist and adds the new release to the manifest.
 
 A release cycle runs release-helper from one commit of its main branch. It pushes a releasable commit,
 lets release-helper's reusable release-please workflow open the release PR and merges it, creates the
