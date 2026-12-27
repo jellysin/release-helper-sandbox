@@ -27,9 +27,9 @@ jobs:
   cycle:
     name: Release cycle
     runs-on: ubuntu-24.04
-    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (30 minutes) plus 30 for the other steps,
+    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (95 minutes) plus 30 for the other steps,
     # so land.py's named timeouts fire first; tests/test_land.py checks it.
-    timeout-minutes: 280
+    timeout-minutes: 345
     permissions:
       contents: write
       actions: write
@@ -56,8 +56,12 @@ jobs:
       - name: Find a merged release an earlier cycle left without its tag or its publication
         id: unreleased
         run: python3 .github/scripts/land.py unreleased
+      # A failed recovery must not keep later versions from being released.
+      # The last step still turns the cycle red and names the tag.
       - name: 'Recover that release: tag, draft, publication'
+        id: recover
         if: steps.unreleased.outputs.tag != ''
+        continue-on-error: true
         env:
           TAG: ${{ steps.unreleased.outputs.tag }}
           COMMIT: ${{ steps.unreleased.outputs.commit }}
@@ -160,3 +164,10 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           python3 .github/scripts/land.py land "cycle/$GITHUB_RUN_ID-catalog" "chore: import $TAG into the sandbox catalog" catalog/manifest.json
+      - name: Fail the cycle when the recovery of an earlier release failed
+        if: ${{ always() && steps.recover.outcome == 'failure' }}
+        env:
+          TAG: ${{ steps.unreleased.outputs.tag }}
+        run: |
+          echo "::error title=recovery::$TAG was merged earlier and could not be tagged and published; see the recovery step"
+          exit 1

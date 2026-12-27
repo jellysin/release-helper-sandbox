@@ -41,8 +41,6 @@ MAX_ID = [
     "list",
     "--workflow",
     "prepare-release.yml",
-    "--event",
-    "workflow_dispatch",
     "--limit",
     "20",
     "--json",
@@ -427,12 +425,14 @@ class TestRunScripts(unittest.TestCase):
         self.assertEqual(calls_find, [])
 
     def test_dispatch_run_order_of_gh_calls(self):
-        """Read highest databaseId, dispatch workflow, and watch only runs after that id."""
+        """Read highest databaseId without --event filter, dispatch workflow, and watch runs after that id."""
         answers = [(0, "100\n", ""), (0, "", ""), (0, "105\n", ""), SUCCESS]
         result, calls = self.replay(
             "dispatch-run.sh", answers, "prepare-release.yml", "Prepare v1", "--ref", "main", "-f", "tag=v1"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--event", calls[0])
+        self.assertNotIn("-e", calls[0])
         self.assertEqual(calls, [MAX_ID, DISPATCH, LIST_AFTER, VIEW_105])
 
         list_after_zero = [
@@ -728,11 +728,13 @@ class TestWaitPolicy(unittest.TestCase):
         current_lines = []
         for raw in content.splitlines():
             stripped = raw.strip()
-            if raw.startswith("      - name:"):
+            if raw.startswith("      - "):
                 if current_name is not None:
                     steps.append((current_name, "\n".join(current_lines)))
-                name = stripped.removeprefix("- name:").strip().strip("'\"")
-                current_name = name
+                if raw.startswith("      - name:"):
+                    current_name = stripped.removeprefix("- name:").strip().strip("'\"")
+                else:
+                    current_name = stripped.removeprefix("- ").strip()
                 current_lines = [raw]
             elif current_name is not None:
                 current_lines.append(raw)
@@ -750,9 +752,26 @@ class TestWaitPolicy(unittest.TestCase):
                     errors.append(f"{name}: missing {snippet}")
         return errors
 
+    @staticmethod
+    def _missing_exact_lines(by_name, required_lines):
+        """Return missing exact stripped lines across named steps."""
+        errors = []
+        for name, expected_lines in required_lines:
+            present = {line.strip() for line in by_name[name].splitlines()}
+            for expected in expected_lines:
+                if expected not in present:
+                    errors.append(f"{name}: missing exact line {expected}")
+        return errors
+
     @classmethod
     def _validate_cycle_recovery(cls, content):
         """Return policy violations for cycle.yml release recovery step order and conditions."""
+        recover_name = "Recover that release: tag, draft, publication"
+        fail_name = "Fail the cycle when the recovery of an earlier release failed"
+        fail_error = (
+            "::error title=recovery::$TAG was merged earlier and could not be tagged and published;"
+            " see the recovery step"
+        )
         steps = cls._cycle_steps(content)
         names = [name for name, _ in steps]
         by_name = dict(steps)
@@ -763,9 +782,8 @@ class TestWaitPolicy(unittest.TestCase):
                 ("id: unreleased", "python3 .github/scripts/land.py unreleased"),
             ),
             (
-                "Recover that release: tag, draft, publication",
+                recover_name,
                 (
-                    "if: steps.unreleased.outputs.tag != ''",
                     ".github/scripts/dispatch-run.sh prepare-release.yml",
                     ".github/scripts/dispatch-run.sh release.yml",
                 ),
@@ -774,28 +792,59 @@ class TestWaitPolicy(unittest.TestCase):
             ("Land a releasable change through a pull request", ()),
             ("Prepare the tag and the draft", (".github/scripts/dispatch-run.sh prepare-release.yml",)),
             ("Package, attest and publish on the tag", (".github/scripts/dispatch-run.sh release.yml",)),
+            ("Land the catalog through a pull request", ()),
+            (fail_name, ("TAG: ${{ steps.unreleased.outputs.tag }}", fail_error)),
+        )
+        exact_lines = (
+            (recover_name, ("id: recover", "if: steps.unreleased.outputs.tag != ''", "continue-on-error: true")),
+            (fail_name, ("if: ${{ always() && steps.recover.outcome == 'failure' }}", "exit 1")),
         )
         if not all(name in by_name for name, _ in required):
             return ["missing expected cycle step"]
         indices = [names.index(name) for name, _ in required]
-        errors = cls._missing_snippets(by_name, required)
+        errors = cls._missing_snippets(by_name, required) + cls._missing_exact_lines(by_name, exact_lines)
         if indices != sorted(indices):
-            errors.append("recovery steps out of order relative to resolve, resume, and land")
+            errors.append("recovery steps out of order")
+        if names[-1] != fail_name:
+            errors.append("recovery failure step is not the last step of the job")
         return errors
 
     def test_cycle_recovery_steps_and_planted_negatives(self):
-        """Verify recovery steps precede resume and first landing, have if guard, and reject mutations."""
+        """Verify recovery continue-on-error, final failure step, and reject planted mutations."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         self.assertEqual(self._validate_cycle_recovery(cycle), [])
 
         missing_if = cycle.replace("if: steps.unreleased.outputs.tag != ''", "env:", 1)
         self.assertNotEqual(self._validate_cycle_recovery(missing_if), [])
 
-        steps = self._cycle_steps(cycle)
-        by_name = dict(steps)
+        no_continue = cycle.replace("        continue-on-error: true\n", "", 1)
+        self.assertNotEqual(no_continue, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(no_continue), [])
+
+        no_always = cycle.replace(
+            "if: ${{ always() && steps.recover.outcome == 'failure' }}",
+            "if: ${{ steps.recover.outcome == 'failure' }}",
+            1,
+        )
+        self.assertNotEqual(no_always, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(no_always), [])
+
+        by_name = dict(self._cycle_steps(cycle))
         find_name = "Find a merged release an earlier cycle left without its tag or its publication"
         resume_name = "Resume a cycle pull request an earlier cycle left open"
         swapped = cycle.replace(by_name[find_name], "PLACEHOLDER", 1)
         swapped = swapped.replace(by_name[resume_name], by_name[find_name], 1)
         swapped = swapped.replace("PLACEHOLDER", by_name[resume_name], 1)
         self.assertNotEqual(self._validate_cycle_recovery(swapped), [])
+
+        fail_name = "Fail the cycle when the recovery of an earlier release failed"
+        removed_last = cycle.replace("\n" + by_name[fail_name], "", 1)
+        self.assertNotEqual(removed_last, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(removed_last), [])
+
+        catalog_name = "Land the catalog through a pull request"
+        moved_before_catalog = cycle.replace(by_name[catalog_name], "PLACEHOLDER", 1)
+        moved_before_catalog = moved_before_catalog.replace(by_name[fail_name], by_name[catalog_name], 1)
+        moved_before_catalog = moved_before_catalog.replace("PLACEHOLDER", by_name[fail_name], 1)
+        self.assertNotEqual(moved_before_catalog, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(moved_before_catalog), [])

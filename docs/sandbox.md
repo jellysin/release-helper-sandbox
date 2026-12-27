@@ -23,10 +23,13 @@ imports it into the catalog with the catalog action, checks the result, and runs
 workflow again to see the merged PR marked tagged. The reusable workflow is called at the commit
 release-helper's consumers pin. The workflows under `.github/workflows` hold the details.
 
-Before opening new changes, `.github/workflows/cycle.yml` checks `version.txt` on `main` with
-`.github/scripts/land.py unreleased` and dispatches tag preparation and publication through
-`.github/scripts/dispatch-run.sh` whenever an earlier cycle stopped after merging a release PR. Later in
-the same run, the release-please workflow marks the recovered release PR tagged too.
+Before opening new changes, `.github/workflows/cycle.yml` runs `.github/scripts/land.py unreleased` to
+check only the newest version on `main` (`version.txt`) for a missing tag or a missing published
+release, and dispatches tag preparation and publication through `.github/scripts/dispatch-run.sh` when
+either is missing. When recovery succeeds, the release-please run later in the cycle marks that release
+PR tagged too. A failed recovery does not stop the cycle, but the cycle ends red naming the tag that
+stayed behind. If only the publication is missing, the cycle still releases a new version. If the tag is
+missing, release-please opens no further release PR until that tag exists.
 
 ## Write access
 

@@ -50,8 +50,9 @@ RUN_POLLS = 120  # twenty minutes: codeql.yml's timeout-minutes
 # Leftover cycle PRs one resume settles; more stops the cycle. Bounded so the waits fit the job timeout.
 MAX_LEFTOVERS = 2
 LEFTOVER = re.compile(r"^cycle/(\d+)-change$")
-# Recovery dispatches prepare-release.yml (10 minutes) and release.yml (15 minutes), plus discovery headroom.
-RECOVERY_SECONDS = 30 * 60
+# Two dispatch-run.sh calls in recovery: each can spend 30s listing + 60s dispatching, 24x30s + 23x5s in
+# find-run.sh (835s), and 1800s + 10s in wait-run.sh (1810s) = 2735s (5470s for both), rounded up to 5m.
+RECOVERY_SECONDS = 95 * 60
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 
@@ -416,13 +417,43 @@ def _head_version():
     return commit, f"v{version}"
 
 
+def _release_published(tag):
+    """Return True when tag has a non-draft GitHub release, False when absent or draft."""
+    owner, name = REPO.split("/", 1)
+    query = (
+        "query($owner: String!, $name: String!, $tag: String!) {"
+        " repository(owner: $owner, name: $name) {"
+        " release(tagName: $tag) { isDraft }"
+        " } }"
+    )
+    variables = {"owner": owner, "name": name, "tag": tag}
+    try:
+        answer = json.loads(
+            gh("api", "graphql", "--input", "-", data=json.dumps({"query": query, "variables": variables}).encode())
+        )
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"unreadable release response for {tag}: {error}") from error
+    if not isinstance(answer, dict) or "errors" in answer or not isinstance(answer.get("data"), dict):
+        raise SystemExit(f"malformed release response for {tag}: {answer!r}")
+    repo = answer["data"].get("repository")
+    if not isinstance(repo, dict) or "release" not in repo:
+        raise SystemExit(f"malformed release response for {tag}: {answer!r}")
+    release = repo["release"]
+    if release is None:
+        return False
+    if isinstance(release, dict) and release.get("isDraft") is True:
+        return False
+    if isinstance(release, dict) and release.get("isDraft") is False:
+        return True
+    raise SystemExit(f"malformed release isDraft for {tag}: {release!r}")
+
+
 def unreleased():
     """Report the newest version.txt commit on main when its tag or published release is missing."""
     commit, tag = _head_version()
     refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}") or []
     tagged = any(item.get("ref") == f"refs/tags/{tag}" for item in refs)
-    releases = api(f"repos/{REPO}/releases?per_page=100") or []
-    published = any(item.get("tag_name") == tag and item.get("draft") is False for item in releases)
+    published = _release_published(tag)
     if tagged and published:
         print(f"{tag} is tagged and published, nothing to recover")
         return

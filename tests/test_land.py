@@ -865,21 +865,63 @@ class TestApproveBothRuns(unittest.TestCase):
 class TestCycleJobTimeout(unittest.TestCase):
     """Verify cycle.yml job timeout accommodates worst-case land.py waits and step headroom."""
 
+    def _recovery_wait_from_scripts(self):
+        """Derive the longest wall-clock wait of two recovery dispatch-run.sh calls from the scripts."""
+        scripts = Path(__file__).resolve().parent.parent / ".github" / "scripts"
+        dispatch = (scripts / "dispatch-run.sh").read_text(encoding="utf-8")
+        watch = (scripts / "watch-run.sh").read_text(encoding="utf-8")
+        find = (scripts / "find-run.sh").read_text(encoding="utf-8")
+        wait = (scripts / "wait-run.sh").read_text(encoding="utf-8")
+        dispatch_timeouts = [int(value) for value in re.findall(r"\btimeout\s+(\d+)\s+gh\b", dispatch)]
+        self.assertEqual(len(dispatch_timeouts), 2)
+        self.assertEqual(len(re.findall(r'/watch-run\.sh"', dispatch)), 1)
+        self.assertEqual(len(re.findall(r'/find-run\.sh"', watch)), 1)
+        self.assertEqual(len(re.findall(r'/wait-run\.sh"', watch)), 1)
+        find_read = int(re.search(r'^FIND_READ_SECONDS="\$\{FIND_READ_SECONDS:-(\d+)\}"$', find, re.MULTILINE)[1])
+        find_polls = int(re.search(r"for \(\(poll=1; poll<=(\d+); poll\+\+\)\)", find)[1])
+        find_pause = re.search(r"\(\( poll == (\d+) \)\) \|\| sleep (\d+)", find)
+        self.assertIsNotNone(find_pause)
+        self.assertEqual(int(find_pause[1]), find_polls)
+        find_wait = find_polls * find_read + (find_polls - 1) * int(find_pause[2])
+        wait_polls = int(re.search(r"^WAIT_POLLS=(\d+)$", wait, re.MULTILINE)[1])
+        wait_seconds = int(re.search(r'^WAIT_SECONDS="\$\{WAIT_SECONDS:-(\d+)\}"$', wait, re.MULTILINE)[1])
+        wait_read = int(re.search(r'^WAIT_READ_SECONDS="\$\{WAIT_READ_SECONDS:-(\d+)\}"$', wait, re.MULTILINE)[1])
+        wait_pause = int(re.search(r"^\s*sleep (\d+)$", wait, re.MULTILINE)[1])
+        self.assertIn("(( left >= limit )) || limit=$left", wait)
+        wait_wait = min(wait_seconds + wait_pause, wait_polls * (wait_read + wait_pause))
+        return 2 * (sum(dispatch_timeouts) + find_wait + wait_wait)
+
+    @staticmethod
+    def _check_recovery_seconds(recovery_seconds, longest_wait):
+        """Return True when recovery_seconds covers longest_wait rounded up to five minutes."""
+        rounded = ((longest_wait + 299) // 300) * 300
+        return recovery_seconds >= longest_wait and recovery_seconds == rounded
+
+    def test_recovery_seconds_derived_from_scripts(self):
+        """Compute longest recovery wait from the shell scripts and fail when RECOVERY_SECONDS is smaller."""
+        longest = self._recovery_wait_from_scripts()
+        rounded = ((longest + 299) // 300) * 300
+        self.assertGreaterEqual(land.RECOVERY_SECONDS, longest)
+        self.assertEqual(land.RECOVERY_SECONDS, rounded)
+        self.assertTrue(self._check_recovery_seconds(land.RECOVERY_SECONDS, longest))
+        self.assertFalse(self._check_recovery_seconds(longest - 1, longest))
+        self.assertFalse(self._check_recovery_seconds(30 * 60, longest))
+
     def test_cycle_job_timeout_accommodates_worst_case_waits(self):
-        """Parse cycle.yml timeout-minutes under cycle job and verify bounds."""
-        self.assertEqual(land.RECOVERY_SECONDS, 30 * 60)
+        """Parse cycle.yml timeout-minutes and its comment under cycle job and verify bounds."""
         workflow_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "cycle.yml"
         content = workflow_path.read_text(encoding="utf-8")
         match = re.search(r"^\s*cycle:.*?^\s*timeout-minutes:\s*(\d+)", content, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(match, "timeout-minutes under cycle job not found in cycle.yml")
         timeout_minutes = int(match.group(1))
         required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + 30 * 60
-        self.assertTrue(
-            timeout_minutes * 60 >= required and timeout_minutes <= 360,
-            f"cycle job timeout {timeout_minutes}m must satisfy N*60 >= {required} and N <= 360",
-        )
         self.assertGreaterEqual(timeout_minutes * 60, required)
-        self.assertLessEqual(timeout_minutes, 360)
+        self.assertLess(timeout_minutes, 360)
+        expected_comment = (
+            f"WORST_CASE_SECONDS ({land.WORST_CASE_SECONDS // 60} minutes) "
+            f"and RECOVERY_SECONDS ({land.RECOVERY_SECONDS // 60} minutes) plus 30"
+        )
+        self.assertIn(expected_comment, content)
 
     def test_worst_case_seconds_grows_when_run_polls_grows(self):
         """Verify worst_case_seconds increases when run_polls grows."""
@@ -917,25 +959,39 @@ class TestUnreleased(unittest.TestCase):
         """Encode version text in the GitHub contents base64 payload shape."""
         return {"encoding": "base64", "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
 
-    def _run(self, commits, content_obj=None, refs=None, releases=None):
-        """Execute land.unreleased() against mocked REST endpoints and return output and prints."""
+    @staticmethod
+    def _graphql_release(release):
+        """Encode a GraphQL repository release response payload for gh stubbing."""
+        return json.dumps({"data": {"repository": {"release": release}}})
+
+    def _run(self, commits, content_obj=None, refs=None, graphql_raw=None):
+        """Execute land.unreleased() against mocked REST and GraphQL calls and return trace details."""
         sha = commits[0].get("sha", "") if commits else ""
         version = ""
         if isinstance(content_obj, dict) and content_obj.get("encoding") == "base64":
             version = base64.b64decode(content_obj["content"]).decode("utf-8", errors="replace").strip()
         tag = f"v{version}"
+        payload = self._graphql_release(None) if graphql_raw is None else graphql_raw
+        api_paths, graphql_calls = [], []
 
         def fake_api(path, *args):
-            """Return staged API payloads for unreleased release checks."""
+            """Return staged REST API payloads and reject any release-list read."""
+            api_paths.append(path)
             responses = {
                 f"repos/{land.REPO}/commits?sha=main&path=version.txt&per_page=1": commits,
                 f"repos/{land.REPO}/contents/version.txt?ref={sha}": content_obj,
                 f"repos/{land.REPO}/git/matching-refs/tags/{tag}": refs,
-                f"repos/{land.REPO}/releases?per_page=100": releases,
             }
             if path in responses:
                 return responses[path]
             raise AssertionError(f"unexpected api call: {path} {args}")
+
+        def fake_gh(*args, data=None):
+            """Replay GraphQL release lookup through gh and reject other gh calls."""
+            if args == ("api", "graphql", "--input", "-"):
+                graphql_calls.append(json.loads(data.decode("utf-8")))
+                return payload
+            raise AssertionError(f"unexpected gh call: {args}")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "github_output"
@@ -943,18 +999,21 @@ class TestUnreleased(unittest.TestCase):
             with (
                 unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}),
                 unittest.mock.patch.object(land, "api", side_effect=fake_api),
+                unittest.mock.patch.object(land, "gh", side_effect=fake_gh),
                 unittest.mock.patch("builtins.print") as mock_print,
             ):
                 land.unreleased()
             messages = [call.args[0] for call in mock_print.call_args_list]
-            return out_path.read_text(encoding="utf-8"), messages
+            return out_path.read_text(encoding="utf-8"), messages, api_paths, graphql_calls
 
     def test_merged_version_without_tag_writes_tag_and_commit(self):
         """Write tag and commit when main records a version with no matching tag ref."""
         sha = "a" * 40
-        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=[], releases=[])
+        out, messages, api_paths, graphql_calls = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=[])
         self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
+        self.assertTrue(all("releases" not in path for path in api_paths))
+        self.assertEqual(len(graphql_calls), 1)
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(tmpdir) / "out")}),
@@ -964,32 +1023,82 @@ class TestUnreleased(unittest.TestCase):
             mock_unreleased.assert_called_once_with()
             self.assertFalse((Path(tmpdir) / "out").exists())
 
+    def test_tag_with_null_release_writes_tag_and_commit(self):
+        """Write tag and commit when the exact tag exists and GraphQL release is null."""
+        sha = "9" * 40
+        refs = [{"ref": "refs/tags/v1.2.3"}]
+        out, messages, api_paths, graphql_calls = self._run(
+            [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release(None)
+        )
+        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(messages, [f"v1.2.3 merged as {sha} has a tag but no published release"])
+        self.assertTrue(all("releases" not in path for path in api_paths))
+        self.assertEqual(len(graphql_calls), 1)
+
     def test_tag_with_draft_only_writes_tag_and_commit(self):
         """Write tag and commit when the exact tag exists but its release is still a draft."""
         sha = "b" * 40
         refs = [{"ref": "refs/tags/v1.2.3"}]
-        releases = [{"tag_name": "v1.2.3", "draft": True}]
-        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        out, messages, api_paths, graphql_calls = self._run(
+            [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release({"isDraft": True})
+        )
         self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has a tag but no published release"])
+        self.assertTrue(all("releases" not in path for path in api_paths))
+        self.assertEqual(len(graphql_calls), 1)
 
     def test_tagged_and_published_writes_nothing(self):
-        """Write no output when the exact tag exists and has a published release."""
+        """Write no output when the exact tag exists and GraphQL isDraft is exactly false."""
         sha = "c" * 40
         refs = [{"ref": "refs/tags/v1.2.3"}]
-        releases = [{"tag_name": "v1.2.3", "draft": False}]
-        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        out, messages, api_paths, graphql_calls = self._run(
+            [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release({"isDraft": False})
+        )
         self.assertEqual(out, "")
         self.assertEqual(messages, ["v1.2.3 is tagged and published, nothing to recover"])
+        self.assertTrue(all("releases" not in path for path in api_paths))
+        self.assertEqual(len(graphql_calls), 1)
+        self.assertEqual(
+            graphql_calls[0]["variables"],
+            {"owner": "jellysin", "name": "release-helper-sandbox", "tag": "v1.2.3"},
+        )
+        self.assertIn("release(tagName: $tag)", graphql_calls[0]["query"])
+        self.assertIn("isDraft", graphql_calls[0]["query"])
 
     def test_prefix_tag_does_not_count_as_exact_tag(self):
         """Ignore prefix-matched tag v1.2.30 when checking whether v1.2.3 exists."""
         sha = "d" * 40
         refs = [{"ref": "refs/tags/v1.2.30"}]
-        releases = [{"tag_name": "v1.2.30", "draft": False}]
-        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        out, messages, api_paths, _ = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs)
         self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
+        self.assertTrue(all("releases" not in path for path in api_paths))
+
+    def test_refuses_malformed_graphql_release_answers(self):
+        """Exit when the GraphQL release response is malformed or isDraft is not a boolean."""
+        sha = "8" * 40
+        refs = [{"ref": "refs/tags/v1.2.3"}]
+        malformed = (
+            "not-json",
+            "null",
+            "[]",
+            json.dumps({}),
+            json.dumps({"data": None}),
+            json.dumps({"data": {}}),
+            json.dumps({"data": {"repository": None}}),
+            json.dumps({"data": {"repository": {}}}),
+            json.dumps({"data": {"repository": {"release": None}}, "errors": [{"message": "failed"}]}),
+            self._graphql_release([]),
+            self._graphql_release({}),
+            self._graphql_release({"isDraft": None}),
+            self._graphql_release({"isDraft": 0}),
+            self._graphql_release({"isDraft": 1}),
+            self._graphql_release({"isDraft": "false"}),
+            self._graphql_release({"isDraft": "true"}),
+        )
+        for raw in malformed:
+            with self.subTest(raw=raw), self.assertRaises(SystemExit):
+                self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=raw)
 
     def test_refuses_missing_commit_bad_sha_or_bad_version(self):
         """Refuse empty commit lists, non-40-hex SHAs, and malformed version strings."""
@@ -997,12 +1106,12 @@ class TestUnreleased(unittest.TestCase):
         bad_commits = ([], [{"sha": good_sha}, {"sha": "f" * 40}], [{"sha": "abc123"}], [{"sha": "E" * 40}])
         for commits in bad_commits:
             with self.subTest(commits=commits), self.assertRaises(SystemExit):
-                self._run(commits, self._b64("1.2.3\n"), refs=[], releases=[])
+                self._run(commits, self._b64("1.2.3\n"), refs=[])
         for bad_version in ("v1.2.3", "1.2", "1.2.3.4", "1.2.x", ""):
             with self.subTest(version=bad_version), self.assertRaises(SystemExit):
-                self._run([{"sha": good_sha}], self._b64(bad_version), refs=[], releases=[])
+                self._run([{"sha": good_sha}], self._b64(bad_version), refs=[])
         with self.assertRaises(SystemExit):
-            self._run([{"sha": good_sha}], {"encoding": "none", "content": "1.2.3"}, refs=[], releases=[])
+            self._run([{"sha": good_sha}], {"encoding": "none", "content": "1.2.3"}, refs=[])
 
 
 class TestMergeWhenClean(unittest.TestCase):
