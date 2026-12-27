@@ -5,6 +5,7 @@
                                          run and squash-merge when CLEAN; print the merge commit
     land.py merge NUMBER                  let CI run on an open release PR and squash-merge it when CLEAN
     land.py resume                        resume and settle leftover cycle PRs that an earlier cycle left open
+    land.py unreleased                    find a merged release on main without its tag or published release
 
 A pull request the job token opens starts pull_request CI runs that wait for approval
 (action_required), and only pull_request runs count as the PR's required checks. This script approves
@@ -49,6 +50,10 @@ RUN_POLLS = 120  # twenty minutes: codeql.yml's timeout-minutes
 # Leftover cycle PRs one resume settles; more stops the cycle. Bounded so the waits fit the job timeout.
 MAX_LEFTOVERS = 2
 LEFTOVER = re.compile(r"^cycle/(\d+)-change$")
+# Recovery dispatches prepare-release.yml (10 minutes) and release.yml (15 minutes), plus discovery headroom.
+RECOVERY_SECONDS = 30 * 60
+SHA = re.compile(r"[0-9a-f]{40}")
+VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
 
 
 def worst_case_seconds(polls, run_polls, pause, leftovers):
@@ -250,6 +255,30 @@ def approve_and_wait(number, started=None, sha=None):
     wait_for_run(number, sha)
 
 
+def open_threads(number):
+    """Return first-comment URLs (or empty strings) for unresolved review threads on PR number."""
+    owner, name = REPO.split("/", 1)
+    query = (
+        "query($owner: String!, $name: String!, $number: Int!) {"
+        " repository(owner: $owner, name: $name) {"
+        " pullRequest(number: $number) {"
+        " reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { url } } } }"
+        " } } }"
+    )
+    variables = {"owner": owner, "name": name, "number": int(number)}
+    answer = json.loads(
+        gh("api", "graphql", "--input", "-", data=json.dumps({"query": query, "variables": variables}).encode())
+    )
+    nodes = answer["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] or []
+    unresolved = []
+    for thread in nodes:
+        if thread and not thread.get("isResolved"):
+            comments = (thread.get("comments") or {}).get("nodes") or []
+            first = comments[0] if comments else None
+            unresolved.append((first.get("url") or "") if isinstance(first, dict) else "")
+    return unresolved
+
+
 def merge_when_clean(number):
     """Squash-merge the PR once the forge reports it CLEAN; return the merge commit."""
     for _ in range(POLLS):
@@ -263,6 +292,11 @@ def merge_when_clean(number):
             return merged["mergeCommit"]["oid"]
         if state["mergeStateStatus"] in ("DIRTY", "BEHIND") or state["state"] != "OPEN":
             raise SystemExit(f"PR #{number} is {state['state']} and {state['mergeStateStatus']}, not mergeable")
+        if state["mergeStateStatus"] == "BLOCKED":
+            threads = open_threads(number)
+            if threads:
+                urls = ", ".join(filter(None, threads)) or "no comment"
+                raise SystemExit(f"PR #{number} is BLOCKED by {len(threads)} open review thread(s): {urls}")
         time.sleep(PAUSE)
     raise SystemExit(f"PR #{number} did not become CLEAN in time")
 
@@ -365,14 +399,51 @@ def resume():
         print(f"PR #{pr['number']} resumed from cycle {cycle_id}, merged as {merged}")
 
 
+def _head_version():
+    """Return the newest version.txt commit SHA on main and its v-prefixed release tag."""
+    commits = api(f"repos/{REPO}/commits?sha=main&path=version.txt&per_page=1")
+    if not isinstance(commits, list) or len(commits) != 1 or not isinstance(commits[0], dict):
+        raise SystemExit("expected one version.txt commit on main")
+    commit = commits[0].get("sha")
+    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise SystemExit(f"unreadable version.txt commit SHA on main: {commit!r}")
+    data = api(f"repos/{REPO}/contents/version.txt?ref={commit}")
+    if not isinstance(data, dict) or data.get("encoding") != "base64":
+        raise SystemExit(f"version.txt at {commit} encoding is not base64")
+    version = base64.b64decode(data["content"]).decode("utf-8", errors="replace").strip()
+    if not VERSION.fullmatch(version):
+        raise SystemExit(f"invalid version in version.txt at {commit}: {version!r}")
+    return commit, f"v{version}"
+
+
+def unreleased():
+    """Report the newest version.txt commit on main when its tag or published release is missing."""
+    commit, tag = _head_version()
+    refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}") or []
+    tagged = any(item.get("ref") == f"refs/tags/{tag}" for item in refs)
+    releases = api(f"repos/{REPO}/releases?per_page=100") or []
+    published = any(item.get("tag_name") == tag and item.get("draft") is False for item in releases)
+    if tagged and published:
+        print(f"{tag} is tagged and published, nothing to recover")
+        return
+    reason = "has a tag but no published release" if tagged else "has no tag"
+    print(f"{tag} merged as {commit} {reason}")
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"tag={tag}\ncommit={commit}\n")
+
+
 def main(arguments):
-    """Dispatch CLI arguments to land, merge, or resume commands and emit output."""
+    """Dispatch CLI arguments to land, merge, resume, or unreleased commands and emit output."""
     if arguments[:1] == ["land"] and len(arguments) >= 4:
         commit = land(arguments[1], arguments[2], arguments[3:])
     elif arguments[:1] == ["merge"] and len(arguments) == 2:
         commit = merge(arguments[1])
     elif arguments == ["resume"]:
         resume()
+        return
+    elif arguments == ["unreleased"]:
+        unreleased()
         return
     else:
         raise SystemExit(__doc__)

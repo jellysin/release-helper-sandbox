@@ -27,9 +27,9 @@ jobs:
   cycle:
     name: Release cycle
     runs-on: ubuntu-24.04
-    # land.py's WORST_CASE_SECONDS (220 minutes) plus 30 for the other steps, so land.py's named
-    # timeouts fire first; tests/test_land.py checks it.
-    timeout-minutes: 250
+    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (30 minutes) plus 30 for the other steps,
+    # so land.py's named timeouts fire first; tests/test_land.py checks it.
+    timeout-minutes: 280
     permissions:
       contents: write
       actions: write
@@ -51,6 +51,20 @@ jobs:
           echo "sha=$helper" >> "$GITHUB_OUTPUT"
           echo "::notice title=release-helper::$helper"
           echo "CYCLE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      # An earlier cycle can stop after merging a release PR and before tagging or publishing it;
+      # recover that version first, and the release-please run below marks the recovered PR tagged.
+      - name: Find a merged release an earlier cycle left without its tag or its publication
+        id: unreleased
+        run: python3 .github/scripts/land.py unreleased
+      - name: 'Recover that release: tag, draft, publication'
+        if: steps.unreleased.outputs.tag != ''
+        env:
+          TAG: ${{ steps.unreleased.outputs.tag }}
+          COMMIT: ${{ steps.unreleased.outputs.commit }}
+          HELPER: ${{ steps.helper.outputs.sha }}
+        run: |
+          .github/scripts/dispatch-run.sh prepare-release.yml "Prepare $TAG" --ref main -f tag="$TAG" -f commit="$COMMIT" -f helper="$HELPER"
+          .github/scripts/dispatch-run.sh release.yml "Publish $TAG" --ref "$TAG" -f helper="$HELPER"
       # An earlier cycle stops at its bounded wait and leaves its PR; this cycle settles it first.
       - name: Resume a cycle pull request an earlier cycle left open
         run: python3 .github/scripts/land.py resume
@@ -108,15 +122,13 @@ jobs:
           COMMIT: ${{ steps.version.outputs.commit }}
           HELPER: ${{ steps.helper.outputs.sha }}
         run: |
-          gh workflow run prepare-release.yml --ref main -f tag="$TAG" -f commit="$COMMIT" -f helper="$HELPER"
-          .github/scripts/watch-run.sh prepare-release.yml "Prepare $TAG"
+          .github/scripts/dispatch-run.sh prepare-release.yml "Prepare $TAG" --ref main -f tag="$TAG" -f commit="$COMMIT" -f helper="$HELPER"
       - name: Package, attest and publish on the tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
           HELPER: ${{ steps.helper.outputs.sha }}
         run: |
-          gh workflow run release.yml --ref "$TAG" -f helper="$HELPER"
-          .github/scripts/watch-run.sh release.yml "Publish $TAG"
+          .github/scripts/dispatch-run.sh release.yml "Publish $TAG" --ref "$TAG" -f helper="$HELPER"
       - name: Check out the release-helper commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

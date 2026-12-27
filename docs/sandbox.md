@@ -23,10 +23,18 @@ imports it into the catalog with the catalog action, checks the result, and runs
 workflow again to see the merged PR marked tagged. The reusable workflow is called at the commit
 release-helper's consumers pin. The workflows under `.github/workflows` hold the details.
 
+Before opening new changes, `.github/workflows/cycle.yml` checks `version.txt` on `main` with
+`.github/scripts/land.py unreleased` and dispatches tag preparation and publication through
+`.github/scripts/dispatch-run.sh` whenever an earlier cycle stopped after merging a release PR. Later in
+the same run, the release-please workflow marks the recovered release PR tagged too.
+
 ## Write access
 
 Every workflow writes with its own job token, scoped to this repository. No token of another
 repository is stored here. main is protected by `.github/rulesets/main.json` (pull requests, signed
 commits, linear history, the CI, governance and CodeQL `analyze (python)` and `analyze (actions)`
 checks): the cycle lands each change through a pull
-request it squash-merges once the forge reports it mergeable, as a consumer would.
+request it squash-merges once the forge reports it mergeable, as a consumer would. Because
+`.github/rulesets/main.json` also requires review thread resolution, `.github/scripts/land.py` stops
+immediately when a pull request is `BLOCKED` by an unresolved review thread and names the open thread
+URLs instead of polling until timeout.

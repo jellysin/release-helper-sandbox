@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -866,16 +867,18 @@ class TestCycleJobTimeout(unittest.TestCase):
 
     def test_cycle_job_timeout_accommodates_worst_case_waits(self):
         """Parse cycle.yml timeout-minutes under cycle job and verify bounds."""
+        self.assertEqual(land.RECOVERY_SECONDS, 30 * 60)
         workflow_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "cycle.yml"
         content = workflow_path.read_text(encoding="utf-8")
         match = re.search(r"^\s*cycle:.*?^\s*timeout-minutes:\s*(\d+)", content, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(match, "timeout-minutes under cycle job not found in cycle.yml")
         timeout_minutes = int(match.group(1))
+        required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + 30 * 60
         self.assertTrue(
-            timeout_minutes * 60 >= land.WORST_CASE_SECONDS + 30 * 60 and timeout_minutes <= 360,
-            f"cycle job timeout {timeout_minutes}m must satisfy N*60 >= {land.WORST_CASE_SECONDS + 30 * 60} and N <= 360",
+            timeout_minutes * 60 >= required and timeout_minutes <= 360,
+            f"cycle job timeout {timeout_minutes}m must satisfy N*60 >= {required} and N <= 360",
         )
-        self.assertGreaterEqual(timeout_minutes * 60, land.WORST_CASE_SECONDS + 30 * 60)
+        self.assertGreaterEqual(timeout_minutes * 60, required)
         self.assertLessEqual(timeout_minutes, 360)
 
     def test_worst_case_seconds_grows_when_run_polls_grows(self):
@@ -904,6 +907,203 @@ class TestCycleJobTimeout(unittest.TestCase):
                 land.resume()
         self.assertIn(f"more than {land.MAX_LEFTOVERS} leftover", str(ctx.exception))
         wait.assert_not_called()
+
+
+class TestUnreleased(unittest.TestCase):
+    """Verify land.py unreleased detects merged versions lacking a tag or published release."""
+
+    @staticmethod
+    def _b64(text):
+        """Encode version text in the GitHub contents base64 payload shape."""
+        return {"encoding": "base64", "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+
+    def _run(self, commits, content_obj=None, refs=None, releases=None):
+        """Execute land.unreleased() against mocked REST endpoints and return output and prints."""
+        sha = commits[0].get("sha", "") if commits else ""
+        version = ""
+        if isinstance(content_obj, dict) and content_obj.get("encoding") == "base64":
+            version = base64.b64decode(content_obj["content"]).decode("utf-8", errors="replace").strip()
+        tag = f"v{version}"
+
+        def fake_api(path, *args):
+            """Return staged API payloads for unreleased release checks."""
+            responses = {
+                f"repos/{land.REPO}/commits?sha=main&path=version.txt&per_page=1": commits,
+                f"repos/{land.REPO}/contents/version.txt?ref={sha}": content_obj,
+                f"repos/{land.REPO}/git/matching-refs/tags/{tag}": refs,
+                f"repos/{land.REPO}/releases?per_page=100": releases,
+            }
+            if path in responses:
+                return responses[path]
+            raise AssertionError(f"unexpected api call: {path} {args}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = Path(tmpdir) / "github_output"
+            out_path.write_text("", encoding="utf-8")
+            with (
+                unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(out_path)}),
+                unittest.mock.patch.object(land, "api", side_effect=fake_api),
+                unittest.mock.patch("builtins.print") as mock_print,
+            ):
+                land.unreleased()
+            messages = [call.args[0] for call in mock_print.call_args_list]
+            return out_path.read_text(encoding="utf-8"), messages
+
+    def test_merged_version_without_tag_writes_tag_and_commit(self):
+        """Write tag and commit when main records a version with no matching tag ref."""
+        sha = "a" * 40
+        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=[], releases=[])
+        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(tmpdir) / "out")}),
+            unittest.mock.patch.object(land, "unreleased") as mock_unreleased,
+        ):
+            land.main(["unreleased"])
+            mock_unreleased.assert_called_once_with()
+            self.assertFalse((Path(tmpdir) / "out").exists())
+
+    def test_tag_with_draft_only_writes_tag_and_commit(self):
+        """Write tag and commit when the exact tag exists but its release is still a draft."""
+        sha = "b" * 40
+        refs = [{"ref": "refs/tags/v1.2.3"}]
+        releases = [{"tag_name": "v1.2.3", "draft": True}]
+        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(messages, [f"v1.2.3 merged as {sha} has a tag but no published release"])
+
+    def test_tagged_and_published_writes_nothing(self):
+        """Write no output when the exact tag exists and has a published release."""
+        sha = "c" * 40
+        refs = [{"ref": "refs/tags/v1.2.3"}]
+        releases = [{"tag_name": "v1.2.3", "draft": False}]
+        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        self.assertEqual(out, "")
+        self.assertEqual(messages, ["v1.2.3 is tagged and published, nothing to recover"])
+
+    def test_prefix_tag_does_not_count_as_exact_tag(self):
+        """Ignore prefix-matched tag v1.2.30 when checking whether v1.2.3 exists."""
+        sha = "d" * 40
+        refs = [{"ref": "refs/tags/v1.2.30"}]
+        releases = [{"tag_name": "v1.2.30", "draft": False}]
+        out, messages = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, releases=releases)
+        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
+
+    def test_refuses_missing_commit_bad_sha_or_bad_version(self):
+        """Refuse empty commit lists, non-40-hex SHAs, and malformed version strings."""
+        good_sha = "e" * 40
+        bad_commits = ([], [{"sha": good_sha}, {"sha": "f" * 40}], [{"sha": "abc123"}], [{"sha": "E" * 40}])
+        for commits in bad_commits:
+            with self.subTest(commits=commits), self.assertRaises(SystemExit):
+                self._run(commits, self._b64("1.2.3\n"), refs=[], releases=[])
+        for bad_version in ("v1.2.3", "1.2", "1.2.3.4", "1.2.x", ""):
+            with self.subTest(version=bad_version), self.assertRaises(SystemExit):
+                self._run([{"sha": good_sha}], self._b64(bad_version), refs=[], releases=[])
+        with self.assertRaises(SystemExit):
+            self._run([{"sha": good_sha}], {"encoding": "none", "content": "1.2.3"}, refs=[], releases=[])
+
+
+class TestMergeWhenClean(unittest.TestCase):
+    """Verify merge_when_clean surfaces unresolved review threads on BLOCKED pull requests."""
+
+    @staticmethod
+    def _threads_payload(nodes):
+        """Encode GraphQL reviewThreads response payload for gh stubbing."""
+        return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}})
+
+    def test_blocked_with_open_thread_stops_at_first_poll(self):
+        """Exit immediately on the first BLOCKED poll when an unresolved review thread exists."""
+        url = "https://github.com/jellysin/release-helper-sandbox/pull/42#discussion_r99"
+        graphql_calls = []
+
+        def fake_gh(*args, data=None):
+            """Replay pr view and graphql calls while rejecting merge calls."""
+            if args == ("pr", "view", "42", "--json", "mergeStateStatus,state"):
+                return json.dumps({"mergeStateStatus": "BLOCKED", "state": "OPEN"})
+            if args == ("api", "graphql", "--input", "-"):
+                graphql_calls.append(json.loads(data.decode("utf-8")))
+                return self._threads_payload(
+                    [
+                        {"isResolved": True, "comments": {"nodes": [{"url": "https://example.invalid/resolved"}]}},
+                        {"isResolved": False, "comments": {"nodes": [{"url": url}]}},
+                    ]
+                )
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with (
+            unittest.mock.patch.object(land, "gh", side_effect=fake_gh) as mock_gh,
+            unittest.mock.patch.object(land.time, "sleep") as mock_sleep,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                land.merge_when_clean("42")
+        self.assertEqual(str(ctx.exception), f"PR #42 is BLOCKED by 1 open review thread(s): {url}")
+        self.assertEqual(mock_gh.call_count, 2)
+        mock_sleep.assert_not_called()
+        self.assertEqual(len(graphql_calls), 1)
+        self.assertEqual(
+            graphql_calls[0]["variables"],
+            {"owner": "jellysin", "name": "release-helper-sandbox", "number": 42},
+        )
+        self.assertIn("first: 100", graphql_calls[0]["query"])
+        self.assertIn("isResolved", graphql_calls[0]["query"])
+        self.assertIn("url", graphql_calls[0]["query"])
+
+    def test_blocked_with_only_resolved_threads_keeps_polling_then_merges(self):
+        """Continue polling when BLOCKED has no unresolved threads and squash-merge once CLEAN."""
+        views = [
+            json.dumps({"mergeStateStatus": "BLOCKED", "state": "OPEN"}),
+            json.dumps({"mergeStateStatus": "CLEAN", "state": "OPEN"}),
+        ]
+        graphql_calls, merges = [], []
+
+        def fake_gh(*args, data=None):
+            """Replay BLOCKED-to-CLEAN transition and record the squash merge."""
+            if args == ("pr", "view", "42", "--json", "mergeStateStatus,state"):
+                return views.pop(0)
+            if args == ("api", "graphql", "--input", "-"):
+                graphql_calls.append(args)
+                return self._threads_payload(
+                    [{"isResolved": True, "comments": {"nodes": [{"url": "https://example.invalid/r1"}]}}]
+                )
+            if args == ("pr", "merge", "42", "--squash", "--delete-branch"):
+                merges.append(args)
+                return ""
+            if args == ("pr", "view", "42", "--json", "mergeCommit,state"):
+                return json.dumps({"mergeCommit": {"oid": "mergedsha42"}, "state": "MERGED"})
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with (
+            unittest.mock.patch.object(land, "gh", side_effect=fake_gh),
+            unittest.mock.patch.object(land.time, "sleep") as mock_sleep,
+            unittest.mock.patch("builtins.print"),
+        ):
+            oid = land.merge_when_clean(42)
+        self.assertEqual(oid, "mergedsha42")
+        self.assertEqual(len(graphql_calls), 1)
+        mock_sleep.assert_called_once_with(land.PAUSE)
+        self.assertEqual(len(merges), 1)
+
+    def test_blocked_thread_without_comment_still_blocks(self):
+        """Count an unresolved review thread even when its comments list is empty."""
+
+        def fake_gh(*args, data=None):
+            """Replay BLOCKED pull request with a commentless unresolved review thread."""
+            if args == ("pr", "view", "42", "--json", "mergeStateStatus,state"):
+                return json.dumps({"mergeStateStatus": "BLOCKED", "state": "OPEN"})
+            if args == ("api", "graphql", "--input", "-"):
+                return self._threads_payload([{"isResolved": False, "comments": {"nodes": []}}])
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with (
+            unittest.mock.patch.object(land, "gh", side_effect=fake_gh),
+            unittest.mock.patch.object(land.time, "sleep") as mock_sleep,
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                land.merge_when_clean(42)
+        self.assertIn("PR #42 is BLOCKED by 1 open review thread(s):", str(ctx.exception))
+        mock_sleep.assert_not_called()
 
 
 if __name__ == "__main__":

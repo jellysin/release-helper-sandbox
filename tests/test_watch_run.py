@@ -15,7 +15,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / ".github" / "scripts"
 BASH = shutil.which("bash")
+JQ = shutil.which("jq")
 VIEW = ["run", "view", "123", "--json", "status,conclusion", "--jq", r'"\(.status) \(.conclusion)"']
+VIEW_105 = ["run", "view", "105", *VIEW[3:]]
 LIST = [
     "run",
     "list",
@@ -30,6 +32,25 @@ LIST = [
     "--jq",
     '[.[] | select(.displayTitle == "Prepare v1")][0].databaseId // empty',
 ]
+LIST_AFTER = [
+    *LIST[:-1],
+    '[.[] | select(.displayTitle == "Prepare v1" and .databaseId > 100)][0].databaseId // empty',
+]
+MAX_ID = [
+    "run",
+    "list",
+    "--workflow",
+    "prepare-release.yml",
+    "--event",
+    "workflow_dispatch",
+    "--limit",
+    "20",
+    "--json",
+    "databaseId",
+    "--jq",
+    "[.[].databaseId] | max // 0",
+]
+DISPATCH = ["workflow", "run", "prepare-release.yml", "--ref", "main", "-f", "tag=v1"]
 PENDING = (0, "in_progress \n", "")
 SUCCESS = (0, "completed success\n", "")
 FAILED_READ = (1, "", "forge read failed\n")
@@ -336,6 +357,122 @@ class TestRunScripts(unittest.TestCase):
         self.assertNotIn("concluded:", result.stdout)
         self.assertEqual(calls, [LIST] + [VIEW] * 3)
 
+    def test_find_and_watch_with_after_pass_jq_filter(self):
+        """Pass databaseId > AFTER to gh run list from both find-run.sh and watch-run.sh."""
+        find_res, find_calls = self.replay(
+            "find-run.sh", [(0, "105\n", "")], "prepare-release.yml", "displayTitle", "Prepare v1", "100"
+        )
+        self.assertEqual(find_res.returncode, 0, find_res.stderr)
+        self.assertEqual(find_res.stdout, "105\n")
+        self.assertEqual(find_calls, [LIST_AFTER])
+
+        watch_res, watch_calls = self.replay(
+            "watch-run.sh", [(0, "105\n", ""), SUCCESS], "prepare-release.yml", "Prepare v1", "100"
+        )
+        self.assertEqual(watch_res.returncode, 0, watch_res.stderr)
+        self.assertEqual(watch_calls, [LIST_AFTER, VIEW_105])
+
+    @unittest.skipUnless(JQ, "jq is not on PATH")
+    def test_find_after_real_jq_skips_old_failed_run(self):
+        """Execute the real jq filter from find-run.sh against an old failed and a new run."""
+        result, calls = self.replay(
+            "find-run.sh", [(0, "105\n", "")], "prepare-release.yml", "displayTitle", "Prepare v1", "100"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        jq_filter = calls[0][-1]
+        old_only = [{"databaseId": 100, "displayTitle": "Prepare v1", "conclusion": "failure"}]
+        both_runs = [
+            {"databaseId": 100, "displayTitle": "Prepare v1", "conclusion": "failure"},
+            {"databaseId": 105, "displayTitle": "Prepare v1", "conclusion": None},
+        ]
+        # Fixed jq binary from shutil.which, argument list, no shell, filter under test.
+        old_res = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+            [JQ, "-r", jq_filter],
+            input=json.dumps(old_only),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(old_res.stdout.strip(), "")
+        # Fixed jq binary from shutil.which, argument list, no shell, filter under test.
+        both_res = subprocess.run(  # nosec B603  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit
+            [JQ, "-r", jq_filter],
+            input=json.dumps(both_runs),
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        self.assertEqual(both_res.stdout.strip(), "105")
+
+    def test_find_and_watch_bad_after_exits_2(self):
+        """Reject non-digit AFTER arguments and extra arguments with exit code 2."""
+        for bad in ("", "abc", "-1", "12x"):
+            with self.subTest(script="find-run.sh", after=bad):
+                res, calls = self.replay("find-run.sh", [], "prepare-release.yml", "displayTitle", "Prepare v1", bad)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("usage:", res.stderr.lower())
+                self.assertIn("[AFTER]", res.stderr)
+                self.assertEqual(calls, [])
+            with self.subTest(script="watch-run.sh", after=bad):
+                res, calls = self.replay("watch-run.sh", [], "prepare-release.yml", "Prepare v1", bad)
+                self.assertEqual(res.returncode, 2)
+                self.assertIn("usage:", res.stderr.lower())
+                self.assertEqual(calls, [])
+        extra_find, calls_find = self.replay(
+            "find-run.sh", [], "prepare-release.yml", "displayTitle", "Prepare v1", "100", "extra"
+        )
+        self.assertEqual(extra_find.returncode, 2)
+        self.assertEqual(calls_find, [])
+
+    def test_dispatch_run_order_of_gh_calls(self):
+        """Read highest databaseId, dispatch workflow, and watch only runs after that id."""
+        answers = [(0, "100\n", ""), (0, "", ""), (0, "105\n", ""), SUCCESS]
+        result, calls = self.replay(
+            "dispatch-run.sh", answers, "prepare-release.yml", "Prepare v1", "--ref", "main", "-f", "tag=v1"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, [MAX_ID, DISPATCH, LIST_AFTER, VIEW_105])
+
+        list_after_zero = [
+            *LIST[:-1],
+            '[.[] | select(.displayTitle == "Prepare v1" and .databaseId > 0)][0].databaseId // empty',
+        ]
+        zero_answers = [(0, "0\n", ""), (0, "", ""), (0, "105\n", ""), SUCCESS]
+        zero_res, zero_calls = self.replay(
+            "dispatch-run.sh", zero_answers, "prepare-release.yml", "Prepare v1", "--ref", "main", "-f", "tag=v1"
+        )
+        self.assertEqual(zero_res.returncode, 0, zero_res.stderr)
+        self.assertEqual(zero_calls, [MAX_ID, DISPATCH, list_after_zero, VIEW_105])
+
+    def test_dispatch_run_failed_first_read_dispatches_nothing(self):
+        """Stop before gh workflow run when the pre-dispatch run list read fails."""
+        result, calls = self.replay(
+            "dispatch-run.sh", [FAILED_READ], "prepare-release.yml", "Prepare v1", "--ref", "main"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [MAX_ID])
+
+    def test_dispatch_run_failed_run_exits_nonzero(self):
+        """Propagate non-zero exit when the dispatched workflow run concludes with failure."""
+        answers = [(0, "100\n", ""), (0, "", ""), (0, "105\n", ""), (0, "completed failure\n", "")]
+        result, calls = self.replay(
+            "dispatch-run.sh", answers, "prepare-release.yml", "Prepare v1", "--ref", "main", "-f", "tag=v1"
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(result.stdout.endswith("concluded: failure\n"))
+        self.assertEqual(calls, [MAX_ID, DISPATCH, LIST_AFTER, VIEW_105])
+
+    def test_dispatch_run_fewer_than_three_arguments_exits_2(self):
+        """Require WORKFLOW, TITLE, and at least one dispatch argument."""
+        for args in ((), ("prepare-release.yml",), ("prepare-release.yml", "Prepare v1")):
+            with self.subTest(args=args):
+                result, calls = self.replay("dispatch-run.sh", [], *args)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("usage:", result.stderr.lower())
+                self.assertEqual(calls, [])
+
 
 @unittest.skipUnless(BASH, "bash is not on PATH; shell scripts require bash")
 @unittest.skipUnless(shutil.which("timeout"), "timeout is not on PATH; wait reads require a deadline")
@@ -575,8 +712,90 @@ class TestWaitPolicy(unittest.TestCase):
         """Require execute permission for direct invocation by the callers."""
         self.assertTrue((SCRIPTS / "wait-run.sh").stat().st_mode & 0o111)
         self.assertTrue((SCRIPTS / "find-run.sh").stat().st_mode & 0o111)
+        self.assertTrue((SCRIPTS / "watch-run.sh").stat().st_mode & 0o111)
+        self.assertTrue((SCRIPTS / "dispatch-run.sh").stat().st_mode & 0o111)
 
     def test_no_single_latest_run_selection(self):
         """Reject selecting one latest run from the reused release branch."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text()
         self.assertNotRegex(cycle, r"--limit\s+1\b")
+
+    @staticmethod
+    def _cycle_steps(content):
+        """Parse step blocks under cycle.yml keyed by normalized step name."""
+        steps = []
+        current_name = None
+        current_lines = []
+        for raw in content.splitlines():
+            stripped = raw.strip()
+            if raw.startswith("      - name:"):
+                if current_name is not None:
+                    steps.append((current_name, "\n".join(current_lines)))
+                name = stripped.removeprefix("- name:").strip().strip("'\"")
+                current_name = name
+                current_lines = [raw]
+            elif current_name is not None:
+                current_lines.append(raw)
+        if current_name is not None:
+            steps.append((current_name, "\n".join(current_lines)))
+        return steps
+
+    @staticmethod
+    def _missing_snippets(by_name, required):
+        """Return missing required command or condition snippets across named steps."""
+        errors = []
+        for name, snippets in required:
+            for snippet in snippets:
+                if snippet not in by_name[name]:
+                    errors.append(f"{name}: missing {snippet}")
+        return errors
+
+    @classmethod
+    def _validate_cycle_recovery(cls, content):
+        """Return policy violations for cycle.yml release recovery step order and conditions."""
+        steps = cls._cycle_steps(content)
+        names = [name for name, _ in steps]
+        by_name = dict(steps)
+        required = (
+            ("Resolve the release-helper commit under test", ()),
+            (
+                "Find a merged release an earlier cycle left without its tag or its publication",
+                ("id: unreleased", "python3 .github/scripts/land.py unreleased"),
+            ),
+            (
+                "Recover that release: tag, draft, publication",
+                (
+                    "if: steps.unreleased.outputs.tag != ''",
+                    ".github/scripts/dispatch-run.sh prepare-release.yml",
+                    ".github/scripts/dispatch-run.sh release.yml",
+                ),
+            ),
+            ("Resume a cycle pull request an earlier cycle left open", ()),
+            ("Land a releasable change through a pull request", ()),
+            ("Prepare the tag and the draft", (".github/scripts/dispatch-run.sh prepare-release.yml",)),
+            ("Package, attest and publish on the tag", (".github/scripts/dispatch-run.sh release.yml",)),
+        )
+        if not all(name in by_name for name, _ in required):
+            return ["missing expected cycle step"]
+        indices = [names.index(name) for name, _ in required]
+        errors = cls._missing_snippets(by_name, required)
+        if indices != sorted(indices):
+            errors.append("recovery steps out of order relative to resolve, resume, and land")
+        return errors
+
+    def test_cycle_recovery_steps_and_planted_negatives(self):
+        """Verify recovery steps precede resume and first landing, have if guard, and reject mutations."""
+        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._validate_cycle_recovery(cycle), [])
+
+        missing_if = cycle.replace("if: steps.unreleased.outputs.tag != ''", "env:", 1)
+        self.assertNotEqual(self._validate_cycle_recovery(missing_if), [])
+
+        steps = self._cycle_steps(cycle)
+        by_name = dict(steps)
+        find_name = "Find a merged release an earlier cycle left without its tag or its publication"
+        resume_name = "Resume a cycle pull request an earlier cycle left open"
+        swapped = cycle.replace(by_name[find_name], "PLACEHOLDER", 1)
+        swapped = swapped.replace(by_name[resume_name], by_name[find_name], 1)
+        swapped = swapped.replace("PLACEHOLDER", by_name[resume_name], 1)
+        self.assertNotEqual(self._validate_cycle_recovery(swapped), [])
