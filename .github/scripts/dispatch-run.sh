@@ -1,16 +1,34 @@
 #!/usr/bin/env bash
-# dispatch-run.sh WORKFLOW TITLE ARG...: record the newest run id, dispatch WORKFLOW and watch the new run.
+# dispatch-run.sh WORKFLOW REF [NAME=VALUE ...]: dispatch WORKFLOW via REST with return_run_details=true
+# and wait for the returned workflow run to succeed.
 set -euo pipefail
-[[ $# -ge 3 && -n "$1" && -n "$2" && "$2" != *\"* && "$2" != *\\* ]] || {
-  echo "usage: $0 WORKFLOW TITLE ARG..." >&2
+usage() {
+  echo "usage: $0 WORKFLOW REF [NAME=VALUE ...]" >&2
   exit 2
 }
+[[ $# -ge 2 && -n "$1" && "$1" != */* && -n "$2" ]] || usage
 workflow="$1"
-title="$2"
+ref="$2"
 shift 2
-after="$(timeout 30 gh run list --workflow "$workflow" --limit 20 \
-  --json databaseId --jq '[.[].databaseId] | max // 0')"
-after="${after:-0}"
-[[ "$after" =~ ^[0-9]+$ ]]
-timeout 60 gh workflow run "$workflow" "$@"
-"$(dirname "$0")/watch-run.sh" "$workflow" "$title" "$after"
+inputs=()
+for arg in "$@"; do
+  [[ "$arg" == *=* ]] || usage
+  name="${arg%%=*}"
+  value="${arg#*=}"
+  [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || usage
+  inputs+=(-f "inputs[$name]=$value")
+done
+run=""
+if ! run="$(timeout 60 gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
+  -f ref="$ref" -F return_run_details=true "${inputs[@]}" --jq .workflow_run_id)"; then
+  echo "failed to dispatch $workflow" >&2
+  exit 1
+fi
+if [[ ! "$run" =~ ^[1-9][0-9]*$ ]]; then
+  echo "$workflow dispatch returned invalid workflow_run_id: '$run'" >&2
+  exit 1
+fi
+echo "$workflow run $run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+conclusion="$("$(dirname "$0")/wait-run.sh" "$run")"
+echo "concluded: $conclusion"
+[[ "$conclusion" == success ]]

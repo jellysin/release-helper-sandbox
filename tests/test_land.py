@@ -869,27 +869,17 @@ class TestCycleJobTimeout(unittest.TestCase):
         """Derive the longest wall-clock wait of two recovery dispatch-run.sh calls from the scripts."""
         scripts = Path(__file__).resolve().parent.parent / ".github" / "scripts"
         dispatch = (scripts / "dispatch-run.sh").read_text(encoding="utf-8")
-        watch = (scripts / "watch-run.sh").read_text(encoding="utf-8")
-        find = (scripts / "find-run.sh").read_text(encoding="utf-8")
         wait = (scripts / "wait-run.sh").read_text(encoding="utf-8")
         dispatch_timeouts = [int(value) for value in re.findall(r"\btimeout\s+(\d+)\s+gh\b", dispatch)]
-        self.assertEqual(len(dispatch_timeouts), 2)
-        self.assertEqual(len(re.findall(r'/watch-run\.sh"', dispatch)), 1)
-        self.assertEqual(len(re.findall(r'/find-run\.sh"', watch)), 1)
-        self.assertEqual(len(re.findall(r'/wait-run\.sh"', watch)), 1)
-        find_read = int(re.search(r'^FIND_READ_SECONDS="\$\{FIND_READ_SECONDS:-(\d+)\}"$', find, re.MULTILINE)[1])
-        find_polls = int(re.search(r"for \(\(poll=1; poll<=(\d+); poll\+\+\)\)", find)[1])
-        find_pause = re.search(r"\(\( poll == (\d+) \)\) \|\| sleep (\d+)", find)
-        self.assertIsNotNone(find_pause)
-        self.assertEqual(int(find_pause[1]), find_polls)
-        find_wait = find_polls * find_read + (find_polls - 1) * int(find_pause[2])
+        self.assertEqual(len(dispatch_timeouts), 1)
+        self.assertEqual(len(re.findall(r'/wait-run\.sh"', dispatch)), 1)
         wait_polls = int(re.search(r"^WAIT_POLLS=(\d+)$", wait, re.MULTILINE)[1])
         wait_seconds = int(re.search(r'^WAIT_SECONDS="\$\{WAIT_SECONDS:-(\d+)\}"$', wait, re.MULTILINE)[1])
         wait_read = int(re.search(r'^WAIT_READ_SECONDS="\$\{WAIT_READ_SECONDS:-(\d+)\}"$', wait, re.MULTILINE)[1])
         wait_pause = int(re.search(r"^\s*sleep (\d+)$", wait, re.MULTILINE)[1])
         self.assertIn("(( left >= limit )) || limit=$left", wait)
         wait_wait = min(wait_seconds + wait_pause, wait_polls * (wait_read + wait_pause))
-        return 2 * (sum(dispatch_timeouts) + find_wait + wait_wait)
+        return 2 * (sum(dispatch_timeouts) + wait_wait)
 
     @staticmethod
     def _check_recovery_seconds(recovery_seconds, longest_wait):
@@ -915,7 +905,7 @@ class TestCycleJobTimeout(unittest.TestCase):
         self.assertIsNotNone(match, "timeout-minutes under cycle job not found in cycle.yml")
         timeout_minutes = int(match.group(1))
         required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + 30 * 60
-        self.assertGreaterEqual(timeout_minutes * 60, required)
+        self.assertEqual(timeout_minutes * 60, required)
         self.assertLess(timeout_minutes, 360)
         expected_comment = (
             f"WORST_CASE_SECONDS ({land.WORST_CASE_SECONDS // 60} minutes) "
@@ -964,7 +954,7 @@ class TestUnreleased(unittest.TestCase):
         """Encode a GraphQL repository release response payload for gh stubbing."""
         return json.dumps({"data": {"repository": {"release": release}}})
 
-    def _run(self, commits, content_obj=None, refs=None, graphql_raw=None):
+    def _run(self, commits, content_obj=None, refs=None, graphql_raw=None, forbid_graphql=False):
         """Execute land.unreleased() against mocked REST and GraphQL calls and return trace details."""
         sha = commits[0].get("sha", "") if commits else ""
         version = ""
@@ -988,7 +978,7 @@ class TestUnreleased(unittest.TestCase):
 
         def fake_gh(*args, data=None):
             """Replay GraphQL release lookup through gh and reject other gh calls."""
-            if args == ("api", "graphql", "--input", "-"):
+            if args == ("api", "graphql", "--input", "-") and not forbid_graphql:
                 graphql_calls.append(json.loads(data.decode("utf-8")))
                 return payload
             raise AssertionError(f"unexpected gh call: {args}")
@@ -1007,13 +997,15 @@ class TestUnreleased(unittest.TestCase):
             return out_path.read_text(encoding="utf-8"), messages, api_paths, graphql_calls
 
     def test_merged_version_without_tag_writes_tag_and_commit(self):
-        """Write tag and commit when main records a version with no matching tag ref."""
+        """Write exact GITHUB_OUTPUT without querying publication when the tag ref is missing."""
         sha = "a" * 40
-        out, messages, api_paths, graphql_calls = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=[])
-        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        out, messages, api_paths, graphql_calls = self._run(
+            [{"sha": sha}], self._b64("1.2.3\n"), refs=[], forbid_graphql=True
+        )
+        self.assertEqual(out, f"tag=v1.2.3\ncommit={sha}\n")
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
         self.assertTrue(all("releases" not in path for path in api_paths))
-        self.assertEqual(len(graphql_calls), 1)
+        self.assertEqual(graphql_calls, [])
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(tmpdir) / "out")}),
@@ -1024,25 +1016,25 @@ class TestUnreleased(unittest.TestCase):
             self.assertFalse((Path(tmpdir) / "out").exists())
 
     def test_tag_with_null_release_writes_tag_and_commit(self):
-        """Write tag and commit when the exact tag exists and GraphQL release is null."""
+        """Write exact tag and commit output when the tag exists and GraphQL release is null."""
         sha = "9" * 40
         refs = [{"ref": "refs/tags/v1.2.3"}]
         out, messages, api_paths, graphql_calls = self._run(
             [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release(None)
         )
-        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(out, f"tag=v1.2.3\ncommit={sha}\n")
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has a tag but no published release"])
         self.assertTrue(all("releases" not in path for path in api_paths))
         self.assertEqual(len(graphql_calls), 1)
 
     def test_tag_with_draft_only_writes_tag_and_commit(self):
-        """Write tag and commit when the exact tag exists but its release is still a draft."""
+        """Write exact tag and commit output when the tag exists but its release is still a draft."""
         sha = "b" * 40
         refs = [{"ref": "refs/tags/v1.2.3"}]
         out, messages, api_paths, graphql_calls = self._run(
             [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release({"isDraft": True})
         )
-        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        self.assertEqual(out, f"tag=v1.2.3\ncommit={sha}\n")
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has a tag but no published release"])
         self.assertTrue(all("releases" not in path for path in api_paths))
         self.assertEqual(len(graphql_calls), 1)
@@ -1066,13 +1058,16 @@ class TestUnreleased(unittest.TestCase):
         self.assertIn("isDraft", graphql_calls[0]["query"])
 
     def test_prefix_tag_does_not_count_as_exact_tag(self):
-        """Ignore prefix-matched tag v1.2.30 when checking whether v1.2.3 exists."""
+        """Ignore prefix-matched tag v1.2.30 without querying publication."""
         sha = "d" * 40
         refs = [{"ref": "refs/tags/v1.2.30"}]
-        out, messages, api_paths, _ = self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs)
-        self.assertEqual(out.splitlines(), ["tag=v1.2.3", f"commit={sha}"])
+        out, messages, api_paths, graphql_calls = self._run(
+            [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, forbid_graphql=True
+        )
+        self.assertEqual(out, f"tag=v1.2.3\ncommit={sha}\n")
         self.assertEqual(messages, [f"v1.2.3 merged as {sha} has no tag"])
         self.assertTrue(all("releases" not in path for path in api_paths))
+        self.assertEqual(graphql_calls, [])
 
     def test_refuses_malformed_graphql_release_answers(self):
         """Exit when the GraphQL release response is malformed or isDraft is not a boolean."""
@@ -1114,13 +1109,109 @@ class TestUnreleased(unittest.TestCase):
             self._run([{"sha": good_sha}], {"encoding": "none", "content": "1.2.3"}, refs=[])
 
 
+class TestAcknowledged(unittest.TestCase):
+    """Verify land.py acknowledged checks the release PR labels for a recovered commit."""
+
+    SHA = "a" * 40
+
+    @classmethod
+    def _pr(cls, number=50, labels=("autorelease: tagged",), sha=None, title="chore(main): release 1.2.3"):
+        """Build a pull request dictionary matching GitHub's commit-pulls response shape."""
+        return {
+            "number": number,
+            "title": title,
+            "merge_commit_sha": cls.SHA if sha is None else sha,
+            "labels": [{"name": name} for name in labels],
+        }
+
+    def test_tagged_ok_and_main_dispatch(self):
+        """Accept exactly one matching release PR marked autorelease: tagged without pending."""
+        pr = self._pr(labels=("release-ready", "autorelease: tagged"))
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            unittest.mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(tmpdir) / "out")}),
+            unittest.mock.patch.object(land, "api", return_value=[pr]) as mock_api,
+            unittest.mock.patch("builtins.print") as mock_print,
+        ):
+            land.main(["acknowledged", self.SHA])
+        mock_api.assert_called_once_with(f"repos/{land.REPO}/commits/{self.SHA}/pulls")
+        self.assertFalse((Path(tmpdir) / "out").exists())
+        self.assertTrue(any("#50" in call.args[0] for call in mock_print.call_args_list))
+
+    def test_pending_raises_naming_pr_and_labels(self):
+        """Reject a release PR still carrying autorelease: pending and name PR and labels."""
+        pr = self._pr(number=51, labels=("autorelease: pending", "release-ready"))
+        with unittest.mock.patch.object(land, "api", return_value=[pr]):
+            with self.assertRaises(SystemExit) as ctx:
+                land.acknowledged(self.SHA)
+        self.assertIn("#51", str(ctx.exception))
+        self.assertIn("autorelease: pending", str(ctx.exception))
+        self.assertIn("release-ready", str(ctx.exception))
+
+    def test_both_tagged_and_pending_raises_naming_pr_and_labels(self):
+        """Reject a release PR carrying both autorelease: tagged and autorelease: pending."""
+        pr = self._pr(number=52, labels=("autorelease: tagged", "autorelease: pending"))
+        with unittest.mock.patch.object(land, "api", return_value=[pr]):
+            with self.assertRaises(SystemExit) as ctx:
+                land.acknowledged(self.SHA)
+        self.assertIn("#52", str(ctx.exception))
+        self.assertIn("autorelease: tagged", str(ctx.exception))
+        self.assertIn("autorelease: pending", str(ctx.exception))
+
+    def test_no_tagged_label_raises_naming_pr_and_labels(self):
+        """Reject a release PR lacking autorelease: tagged even without autorelease: pending."""
+        for labels, expected in (((), "none"), (("release-ready",), "release-ready")):
+            prs = [self._pr(number=53, labels=labels)]
+            with self.subTest(labels=labels), unittest.mock.patch.object(land, "api", return_value=prs):
+                with self.assertRaises(SystemExit) as ctx:
+                    land.acknowledged(self.SHA)
+                self.assertIn("#53", str(ctx.exception))
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_no_pr_or_non_release_title_raises(self):
+        """Reject commit-pulls responses containing zero matching release PRs."""
+        non_release = self._pr(title="fix: release cycle change")
+        for pulls in ([], [non_release]):
+            with self.subTest(count=len(pulls)), unittest.mock.patch.object(land, "api", return_value=pulls):
+                with self.assertRaises(SystemExit) as ctx:
+                    land.acknowledged(self.SHA)
+                self.assertIn(self.SHA, str(ctx.exception))
+
+    def test_two_prs_raises_naming_prs(self):
+        """Reject commit-pulls responses containing more than one matching release PR."""
+        pulls = [self._pr(number=54), self._pr(number=55, title="chore(main): release 1.2.4")]
+        with unittest.mock.patch.object(land, "api", return_value=pulls):
+            with self.assertRaises(SystemExit) as ctx:
+                land.acknowledged(self.SHA)
+        self.assertIn("#54", str(ctx.exception))
+        self.assertIn("#55", str(ctx.exception))
+
+    def test_pr_with_other_merge_commit_ignored(self):
+        """Filter out PRs whose merge_commit_sha differs from COMMIT."""
+        other = self._pr(number=56, labels=("autorelease: pending",), sha="b" * 40)
+        with unittest.mock.patch.object(land, "api", return_value=[other]):
+            with self.assertRaises(SystemExit):
+                land.acknowledged(self.SHA)
+        matching = self._pr(number=57, labels=("autorelease: tagged",))
+        with (
+            unittest.mock.patch.object(land, "api", return_value=[other, matching]),
+            unittest.mock.patch("builtins.print") as mock_print,
+        ):
+            land.acknowledged(self.SHA)
+        self.assertTrue(any("#57" in call.args[0] for call in mock_print.call_args_list))
+
+
 class TestMergeWhenClean(unittest.TestCase):
     """Verify merge_when_clean surfaces unresolved review threads on BLOCKED pull requests."""
 
     @staticmethod
-    def _threads_payload(nodes):
-        """Encode GraphQL reviewThreads response payload for gh stubbing."""
-        return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}})
+    def _threads_payload(nodes, has_next=False, end_cursor=None):
+        """Encode GraphQL reviewThreads response payload with pageInfo for gh stubbing."""
+        threads = {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+        }
+        return json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}})
 
     def test_blocked_with_open_thread_stops_at_first_poll(self):
         """Exit immediately on the first BLOCKED poll when an unresolved review thread exists."""
@@ -1153,9 +1244,13 @@ class TestMergeWhenClean(unittest.TestCase):
         self.assertEqual(len(graphql_calls), 1)
         self.assertEqual(
             graphql_calls[0]["variables"],
-            {"owner": "jellysin", "name": "release-helper-sandbox", "number": 42},
+            {"owner": "jellysin", "name": "release-helper-sandbox", "number": 42, "cursor": None},
         )
         self.assertIn("first: 100", graphql_calls[0]["query"])
+        self.assertIn("after: $cursor", graphql_calls[0]["query"])
+        self.assertIn("pageInfo", graphql_calls[0]["query"])
+        self.assertIn("hasNextPage", graphql_calls[0]["query"])
+        self.assertIn("endCursor", graphql_calls[0]["query"])
         self.assertIn("isResolved", graphql_calls[0]["query"])
         self.assertIn("url", graphql_calls[0]["query"])
 
@@ -1194,6 +1289,61 @@ class TestMergeWhenClean(unittest.TestCase):
         mock_sleep.assert_called_once_with(land.PAUSE)
         self.assertEqual(len(merges), 1)
 
+    def test_clean_merges_without_reading_open_threads(self):
+        """Merge immediately when CLEAN without querying review threads even if stubbed open."""
+        merges = []
+
+        def fake_gh(*args, data=None):
+            """Replay CLEAN state and fail if any GraphQL thread query is attempted."""
+            if args == ("pr", "view", "42", "--json", "mergeStateStatus,state"):
+                return json.dumps({"mergeStateStatus": "CLEAN", "state": "OPEN"})
+            if args == ("pr", "merge", "42", "--squash", "--delete-branch"):
+                merges.append(args)
+                return ""
+            if args == ("pr", "view", "42", "--json", "mergeCommit,state"):
+                return json.dumps({"mergeCommit": {"oid": "mergedsha42"}, "state": "MERGED"})
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with (
+            unittest.mock.patch.object(land, "gh", side_effect=fake_gh),
+            unittest.mock.patch.object(land, "open_threads", side_effect=AssertionError("read threads on CLEAN")),
+            unittest.mock.patch.object(land.time, "sleep") as mock_sleep,
+            unittest.mock.patch("builtins.print"),
+        ):
+            oid = land.merge_when_clean(42)
+        self.assertEqual(oid, "mergedsha42")
+        self.assertEqual(len(merges), 1)
+        mock_sleep.assert_not_called()
+
+    def test_unstable_and_unknown_poll_without_reading_threads(self):
+        """Keep polling across UNSTABLE and UNKNOWN states without reading review threads."""
+        views = [
+            json.dumps({"mergeStateStatus": "UNSTABLE", "state": "OPEN"}),
+            json.dumps({"mergeStateStatus": "UNKNOWN", "state": "OPEN"}),
+            json.dumps({"mergeStateStatus": "CLEAN", "state": "OPEN"}),
+        ]
+
+        def fake_gh(*args, data=None):
+            """Replay UNSTABLE and UNKNOWN polls followed by CLEAN merge."""
+            if args == ("pr", "view", "42", "--json", "mergeStateStatus,state"):
+                return views.pop(0)
+            if args == ("pr", "merge", "42", "--squash", "--delete-branch"):
+                return ""
+            if args == ("pr", "view", "42", "--json", "mergeCommit,state"):
+                return json.dumps({"mergeCommit": {"oid": "mergedsha42"}, "state": "MERGED"})
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with (
+            unittest.mock.patch.object(land, "gh", side_effect=fake_gh),
+            unittest.mock.patch.object(land, "open_threads") as mock_threads,
+            unittest.mock.patch.object(land.time, "sleep") as mock_sleep,
+            unittest.mock.patch("builtins.print"),
+        ):
+            oid = land.merge_when_clean(42)
+        self.assertEqual(oid, "mergedsha42")
+        mock_threads.assert_not_called()
+        self.assertEqual(mock_sleep.call_count, 2)
+
     def test_blocked_thread_without_comment_still_blocks(self):
         """Count an unresolved review thread even when its comments list is empty."""
 
@@ -1213,6 +1363,68 @@ class TestMergeWhenClean(unittest.TestCase):
                 land.merge_when_clean(42)
         self.assertIn("PR #42 is BLOCKED by 1 open review thread(s):", str(ctx.exception))
         mock_sleep.assert_not_called()
+
+    def test_open_threads_unresolved_on_second_page_passes_cursor_and_stops(self):
+        """Pass endCursor to page 2 and return immediately without fetching page 3."""
+        resolved = {"isResolved": True, "comments": {"nodes": [{"url": "https://example.invalid/r"}]}}
+        url = "https://github.com/jellysin/release-helper-sandbox/pull/42#discussion_r202"
+        unresolved = {"isResolved": False, "comments": {"nodes": [{"url": url}]}}
+        pages = [
+            self._threads_payload([resolved] * 100, has_next=True, end_cursor="cursor-page-1"),
+            self._threads_payload([resolved, unresolved], has_next=True, end_cursor="cursor-page-2"),
+        ]
+        calls = []
+
+        def fake_gh(*args, data=None):
+            """Record GraphQL pagination variables and return staged reviewThread pages."""
+            self.assertEqual(args, ("api", "graphql", "--input", "-"))
+            calls.append(json.loads(data.decode("utf-8")))
+            return pages[len(calls) - 1]
+
+        with unittest.mock.patch.object(land, "gh", side_effect=fake_gh):
+            result = land.open_threads(42)
+        self.assertEqual(result, [url])
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0]["variables"]["cursor"])
+        self.assertEqual(calls[1]["variables"]["cursor"], "cursor-page-1")
+
+    def test_open_threads_all_resolved_across_ten_full_pages_exits_naming_pr(self):
+        """Stop after 10 full resolved pages when hasNextPage stays true and name the PR."""
+        resolved = {"isResolved": True, "comments": {"nodes": [{"url": "https://example.invalid/r"}]}}
+        calls = []
+
+        def fake_gh(*args, data=None):
+            """Record GraphQL cursor progression across 10 full resolved pages."""
+            self.assertEqual(args, ("api", "graphql", "--input", "-"))
+            calls.append(json.loads(data.decode("utf-8")))
+            return self._threads_payload([resolved] * 100, has_next=True, end_cursor=f"cursor-{len(calls)}")
+
+        with unittest.mock.patch.object(land, "gh", side_effect=fake_gh):
+            with self.assertRaises(SystemExit) as ctx:
+                land.open_threads(42)
+        self.assertIn("PR #42", str(ctx.exception))
+        self.assertEqual(len(calls), 10)
+        self.assertEqual(
+            [call["variables"]["cursor"] for call in calls],
+            [None, *[f"cursor-{index}" for index in range(1, 10)]],
+        )
+
+    def test_open_threads_ten_pages_ending_cleanly_returns_empty(self):
+        """Return empty list when the tenth resolved page reports hasNextPage false."""
+        resolved = {"isResolved": True, "comments": {"nodes": [{"url": "https://example.invalid/r"}]}}
+        calls = []
+
+        def fake_gh(*args, data=None):
+            """Return hasNextPage true for pages 1..9 and false on page 10."""
+            self.assertEqual(args, ("api", "graphql", "--input", "-"))
+            calls.append(json.loads(data.decode("utf-8")))
+            has_next = len(calls) < 10
+            cursor = f"cursor-{len(calls)}" if has_next else None
+            return self._threads_payload([resolved] * 100, has_next=has_next, end_cursor=cursor)
+
+        with unittest.mock.patch.object(land, "gh", side_effect=fake_gh):
+            self.assertEqual(land.open_threads(42), [])
+        self.assertEqual(len(calls), 10)
 
 
 if __name__ == "__main__":

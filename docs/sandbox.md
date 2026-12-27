@@ -24,12 +24,16 @@ workflow again to see the merged PR marked tagged. The reusable workflow is call
 release-helper's consumers pin. The workflows under `.github/workflows` hold the details.
 
 Before opening new changes, `.github/workflows/cycle.yml` runs `.github/scripts/land.py unreleased` to
-check only the newest version on `main` (`version.txt`) for a missing tag or a missing published
-release, and dispatches tag preparation and publication through `.github/scripts/dispatch-run.sh` when
-either is missing. When recovery succeeds, the release-please run later in the cycle marks that release
-PR tagged too. A failed recovery does not stop the cycle, but the cycle ends red naming the tag that
-stayed behind. If only the publication is missing, the cycle still releases a new version. If the tag is
-missing, release-please opens no further release PR until that tag exists.
+check only the newest version on `main` (`version.txt`) for a missing tag, checking for a published
+release only when that tag already exists, and dispatches tag preparation and publication through
+`.github/scripts/dispatch-run.sh` (using GitHub's workflow dispatch `return_run_details=true` response
+and `.github/scripts/wait-run.sh`) when either is missing. When recovery succeeds, the release-please
+run later in the cycle marks that release PR tagged too, and `.github/scripts/land.py acknowledged`
+checks that the recovered release PR carries `autorelease: tagged` without `autorelease: pending`. A
+failed lookup, recovery or acknowledgement check does not stop the rest of the cycle, and the final step
+turns the cycle red (naming the tag when recovery or acknowledgement failed). If only the publication is
+missing, the cycle still releases a new version. If the tag is missing, release-please opens no further
+release PR until that tag exists.
 
 ## Write access
 
@@ -38,6 +42,7 @@ repository is stored here. main is protected by `.github/rulesets/main.json` (pu
 commits, linear history, the CI, governance and CodeQL `analyze (python)` and `analyze (actions)`
 checks): the cycle lands each change through a pull
 request it squash-merges once the forge reports it mergeable, as a consumer would. Because
-`.github/rulesets/main.json` also requires review thread resolution, `.github/scripts/land.py` stops
-immediately when a pull request is `BLOCKED` by an unresolved review thread and names the open thread
-URLs instead of polling until timeout.
+`.github/rulesets/main.json` also requires review thread resolution, `.github/scripts/land.py` checks up
+to ten 100-thread GraphQL pages when a pull request is `BLOCKED`, stops at the first page with an
+unresolved review thread to name the open thread URLs instead of polling until timeout, and fails naming
+the pull request when more than ten pages are all resolved.

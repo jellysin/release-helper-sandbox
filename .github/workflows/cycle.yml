@@ -27,9 +27,9 @@ jobs:
   cycle:
     name: Release cycle
     runs-on: ubuntu-24.04
-    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (95 minutes) plus 30 for the other steps,
+    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (65 minutes) plus 30 for the other steps,
     # so land.py's named timeouts fire first; tests/test_land.py checks it.
-    timeout-minutes: 345
+    timeout-minutes: 315
     permissions:
       contents: write
       actions: write
@@ -52,11 +52,13 @@ jobs:
           echo "::notice title=release-helper::$helper"
           echo "CYCLE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
       # An earlier cycle can stop after merging a release PR and before tagging or publishing it;
-      # recover that version first, and the release-please run below marks the recovered PR tagged.
+      # check main's newest version without blocking the cycle on a failed lookup, recover it when
+      # needed, and verify after the release-please run below that its PR was marked tagged.
       - name: Find a merged release an earlier cycle left without its tag or its publication
         id: unreleased
+        continue-on-error: true
         run: python3 .github/scripts/land.py unreleased
-      # A failed recovery must not keep later versions from being released.
+      # A failed recovery must not stop settling leftover PRs or running the rest of the cycle.
       # The last step still turns the cycle red and names the tag.
       - name: 'Recover that release: tag, draft, publication'
         id: recover
@@ -67,8 +69,8 @@ jobs:
           COMMIT: ${{ steps.unreleased.outputs.commit }}
           HELPER: ${{ steps.helper.outputs.sha }}
         run: |
-          .github/scripts/dispatch-run.sh prepare-release.yml "Prepare $TAG" --ref main -f tag="$TAG" -f commit="$COMMIT" -f helper="$HELPER"
-          .github/scripts/dispatch-run.sh release.yml "Publish $TAG" --ref "$TAG" -f helper="$HELPER"
+          .github/scripts/dispatch-run.sh prepare-release.yml main tag="$TAG" commit="$COMMIT" helper="$HELPER"
+          .github/scripts/dispatch-run.sh release.yml "$TAG" helper="$HELPER"
       # An earlier cycle stops at its bounded wait and leaves its PR; this cycle settles it first.
       - name: Resume a cycle pull request an earlier cycle left open
         run: python3 .github/scripts/land.py resume
@@ -82,8 +84,7 @@ jobs:
       - name: Open the release PR with release-helper's reusable release-please workflow
         id: release-pr
         run: |
-          gh workflow run release-automation.yml --ref main -f cycle="$GITHUB_RUN_ID-open"
-          .github/scripts/watch-run.sh release-automation.yml "Release PR for cycle $GITHUB_RUN_ID-open"
+          .github/scripts/dispatch-run.sh release-automation.yml main cycle="$GITHUB_RUN_ID-open"
           pr="$(gh pr list --state open --label 'autorelease: pending' --json number,title,headRefName --jq '[.[] | select(.headRefName | startswith("release-please--branches--main"))][0] | "\(.number) \(.title)"')"
           number="${pr%% *}"
           title="${pr#* }"
@@ -102,7 +103,7 @@ jobs:
           gh pr edit "$NUMBER" --add-label release-ready
           read -r branch sha <<< "$(timeout 30 gh pr view "$NUMBER" --json headRefName,headRefOid --jq '"\(.headRefName) \(.headRefOid)"')"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "release PR #$NUMBER has no readable head commit: '$sha'" >&2; exit 1; }
-          run="$(.github/scripts/find-run.sh ci.yml headSha "$sha")"
+          run="$(.github/scripts/find-run.sh ci.yml "$sha")"
           [[ "$run" =~ ^[0-9]+$ ]] || { echo "no dispatched CI run on $branch" >&2; exit 1; }
           conclusion="$(.github/scripts/wait-run.sh "$run")"
           if [[ "$conclusion" != success ]]; then
@@ -126,13 +127,13 @@ jobs:
           COMMIT: ${{ steps.version.outputs.commit }}
           HELPER: ${{ steps.helper.outputs.sha }}
         run: |
-          .github/scripts/dispatch-run.sh prepare-release.yml "Prepare $TAG" --ref main -f tag="$TAG" -f commit="$COMMIT" -f helper="$HELPER"
+          .github/scripts/dispatch-run.sh prepare-release.yml main tag="$TAG" commit="$COMMIT" helper="$HELPER"
       - name: Package, attest and publish on the tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
           HELPER: ${{ steps.helper.outputs.sha }}
         run: |
-          .github/scripts/dispatch-run.sh release.yml "Publish $TAG" --ref "$TAG" -f helper="$HELPER"
+          .github/scripts/dispatch-run.sh release.yml "$TAG" helper="$HELPER"
       - name: Check out the release-helper commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,8 +155,7 @@ jobs:
         env:
           NUMBER: ${{ steps.release-pr.outputs.number }}
         run: |
-          gh workflow run release-automation.yml --ref main -f cycle="$GITHUB_RUN_ID-tagged"
-          .github/scripts/watch-run.sh release-automation.yml "Release PR for cycle $GITHUB_RUN_ID-tagged"
+          .github/scripts/dispatch-run.sh release-automation.yml main cycle="$GITHUB_RUN_ID-tagged"
           labels="$(gh pr view "$NUMBER" --json labels --jq '[.labels[].name] | sort | join(",")')"
           [[ ",$labels," == *",autorelease: tagged,"* && ",$labels," != *",autorelease: pending,"* ]] || { echo "release PR #$NUMBER labels: $labels" >&2; exit 1; }
           echo "release PR #$NUMBER labels: $labels"
@@ -164,10 +164,25 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           python3 .github/scripts/land.py land "cycle/$GITHUB_RUN_ID-catalog" "chore: import $TAG into the sandbox catalog" catalog/manifest.json
-      - name: Fail the cycle when the recovery of an earlier release failed
-        if: ${{ always() && steps.recover.outcome == 'failure' }}
+      - name: Check that release-please marked the recovered release PR tagged
+        id: acknowledged
+        if: steps.recover.outcome == 'success'
+        continue-on-error: true
         env:
+          COMMIT: ${{ steps.unreleased.outputs.commit }}
+        run: python3 .github/scripts/land.py acknowledged "$COMMIT"
+      - name: Fail the cycle when unreleased lookup, recovery or acknowledgement failed
+        if: always() && (steps.unreleased.outcome == 'failure' || steps.recover.outcome == 'failure' || steps.acknowledged.outcome == 'failure')
+        env:
+          UNRELEASED: ${{ steps.unreleased.outcome }}
+          RECOVER: ${{ steps.recover.outcome }}
           TAG: ${{ steps.unreleased.outputs.tag }}
         run: |
-          echo "::error title=recovery::$TAG was merged earlier and could not be tagged and published; see the recovery step"
+          if [[ "$UNRELEASED" == failure ]]; then
+            echo "::error title=unreleased::could not check main for an unreleased version; see the unreleased step"
+          elif [[ "$RECOVER" == failure ]]; then
+            echo "::error title=recovery::$TAG was merged earlier and could not be tagged and published; see the recovery step"
+          else
+            echo "::error title=acknowledged::$TAG was recovered, but its release PR was not marked autorelease: tagged; see the acknowledged step"
+          fi
           exit 1

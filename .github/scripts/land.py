@@ -6,6 +6,7 @@
     land.py merge NUMBER                  let CI run on an open release PR and squash-merge it when CLEAN
     land.py resume                        resume and settle leftover cycle PRs that an earlier cycle left open
     land.py unreleased                    find a merged release on main without its tag or published release
+    land.py acknowledged COMMIT           verify the release PR merged as COMMIT is marked autorelease: tagged
 
 A pull request the job token opens starts pull_request CI runs that wait for approval
 (action_required), and only pull_request runs count as the PR's required checks. This script approves
@@ -47,14 +48,17 @@ POLLS, PAUSE = 60, 10  # at most ten minutes for each wait
 # Newest runs read per workflow; a run older than this page counts as not appeared (fail closed).
 RUN_PAGE = 100
 RUN_POLLS = 120  # twenty minutes: codeql.yml's timeout-minutes
+THREAD_PAGE = 100
+THREAD_PAGES = 10
 # Leftover cycle PRs one resume settles; more stops the cycle. Bounded so the waits fit the job timeout.
 MAX_LEFTOVERS = 2
 LEFTOVER = re.compile(r"^cycle/(\d+)-change$")
-# Two dispatch-run.sh calls in recovery: each can spend 30s listing + 60s dispatching, 24x30s + 23x5s in
-# find-run.sh (835s), and 1800s + 10s in wait-run.sh (1810s) = 2735s (5470s for both), rounded up to 5m.
-RECOVERY_SECONDS = 95 * 60
+# Two dispatch-run.sh calls in recovery: each can spend 60s dispatching and 1800s + 10s in wait-run.sh
+# (1810s) = 1870s (3740s for both), rounded up to 5m.
+RECOVERY_SECONDS = 65 * 60
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"\d+\.\d+\.\d+", re.ASCII)
+RELEASE_TITLE = re.compile(r"chore\(main\): release \d+\.\d+\.\d+", re.ASCII)
 
 
 def worst_case_seconds(polls, run_polls, pause, leftovers):
@@ -256,21 +260,8 @@ def approve_and_wait(number, started=None, sha=None):
     wait_for_run(number, sha)
 
 
-def open_threads(number):
-    """Return first-comment URLs (or empty strings) for unresolved review threads on PR number."""
-    owner, name = REPO.split("/", 1)
-    query = (
-        "query($owner: String!, $name: String!, $number: Int!) {"
-        " repository(owner: $owner, name: $name) {"
-        " pullRequest(number: $number) {"
-        " reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { url } } } }"
-        " } } }"
-    )
-    variables = {"owner": owner, "name": name, "number": int(number)}
-    answer = json.loads(
-        gh("api", "graphql", "--input", "-", data=json.dumps({"query": query, "variables": variables}).encode())
-    )
-    nodes = answer["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"] or []
+def _unresolved_urls(nodes):
+    """Extract first-comment URLs (or empty strings) for unresolved review thread nodes."""
     unresolved = []
     for thread in nodes:
         if thread and not thread.get("isResolved"):
@@ -278,6 +269,36 @@ def open_threads(number):
             first = comments[0] if comments else None
             unresolved.append((first.get("url") or "") if isinstance(first, dict) else "")
     return unresolved
+
+
+def open_threads(number):
+    """Return first-comment URLs for the first page with unresolved review threads on PR number."""
+    owner, name = REPO.split("/", 1)
+    query = (
+        "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {"
+        " repository(owner: $owner, name: $name) {"
+        " pullRequest(number: $number) {"
+        f" reviewThreads(first: {THREAD_PAGE}, after: $cursor) {{"
+        " nodes { isResolved comments(first: 1) { nodes { url } } }"
+        " pageInfo { hasNextPage endCursor }"
+        " } } } }"
+    )
+    cursor = None
+    for _ in range(THREAD_PAGES):
+        variables = {"owner": owner, "name": name, "number": int(number), "cursor": cursor}
+        payload = json.dumps({"query": query, "variables": variables}).encode()
+        answer = json.loads(gh("api", "graphql", "--input", "-", data=payload))
+        threads = answer["data"]["repository"]["pullRequest"]["reviewThreads"]
+        unresolved = _unresolved_urls(threads.get("nodes") or [])
+        if unresolved:
+            return unresolved
+        page_info = threads.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return []
+        cursor = page_info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise SystemExit(f"PR #{number}: reviewThreads hasNextPage without endCursor")
+    raise SystemExit(f"PR #{number}: more than {THREAD_PAGES} pages of resolved review threads")
 
 
 def merge_when_clean(number):
@@ -453,8 +474,7 @@ def unreleased():
     commit, tag = _head_version()
     refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}") or []
     tagged = any(item.get("ref") == f"refs/tags/{tag}" for item in refs)
-    published = _release_published(tag)
-    if tagged and published:
+    if tagged and _release_published(tag):
         print(f"{tag} is tagged and published, nothing to recover")
         return
     reason = "has a tag but no published release" if tagged else "has no tag"
@@ -464,8 +484,40 @@ def unreleased():
             output.write(f"tag={tag}\ncommit={commit}\n")
 
 
+def _release_pr_for_commit(commit, pulls):
+    """Select the unique release-please PR merged as commit from a commit-pulls response."""
+    if not isinstance(pulls, list):
+        raise SystemExit(f"malformed pull request list for {commit}: {pulls!r}")
+    matching = [
+        pr
+        for pr in pulls
+        if isinstance(pr, dict)
+        and pr.get("merge_commit_sha") == commit
+        and RELEASE_TITLE.fullmatch(pr.get("title") or "")
+    ]
+    if not matching:
+        raise SystemExit(f"expected 1 release PR merged as {commit}, found 0")
+    if len(matching) > 1:
+        numbers = ", ".join(f"#{pr.get('number')}" for pr in matching)
+        raise SystemExit(f"expected 1 release PR merged as {commit}, found {len(matching)}: {numbers}")
+    return matching[0]
+
+
+def acknowledged(commit):
+    """Verify the single release PR merged as commit carries autorelease: tagged and not pending."""
+    if not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise SystemExit(f"invalid release commit SHA: {commit!r}")
+    pr = _release_pr_for_commit(commit, api(f"repos/{REPO}/commits/{commit}/pulls"))
+    raw = pr.get("labels") or []
+    labels = sorted(item["name"] for item in raw if isinstance(item, dict) and isinstance(item.get("name"), str))
+    if "autorelease: tagged" not in labels or "autorelease: pending" in labels:
+        rendered = ", ".join(labels) or "none"
+        raise SystemExit(f"release PR #{pr.get('number')} merged as {commit} has labels: {rendered}")
+    print(f"release PR #{pr.get('number')} merged as {commit} acknowledged: {', '.join(labels)}")
+
+
 def main(arguments):
-    """Dispatch CLI arguments to land, merge, resume, or unreleased commands and emit output."""
+    """Dispatch CLI arguments to land, merge, resume, unreleased, or acknowledged commands."""
     if arguments[:1] == ["land"] and len(arguments) >= 4:
         commit = land(arguments[1], arguments[2], arguments[3:])
     elif arguments[:1] == ["merge"] and len(arguments) == 2:
@@ -475,6 +527,9 @@ def main(arguments):
         return
     elif arguments == ["unreleased"]:
         unreleased()
+        return
+    elif arguments[:1] == ["acknowledged"] and len(arguments) == 2:
+        acknowledged(arguments[1])
         return
     else:
         raise SystemExit(__doc__)
