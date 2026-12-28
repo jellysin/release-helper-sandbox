@@ -13,7 +13,7 @@ For working plugins, follow the [JellySin installation guide](https://jellysin.g
 
 1. Find the Release Helper commit and run ID in [the last merged change](cycle/last-run.txt).
 2. Open the matching [release cycle](https://github.com/jellysin/release-helper-sandbox/actions/workflows/cycle.yml) to see how [Release Helper](https://github.com/jellysin/release-helper) packages the plugin and records its provenance.
-3. Find the published version in the [test catalog](catalog/manifest.json).
+3. Check that the run finished successfully, then look up the version in the [test catalog](catalog/manifest.json). The workflow records the run ID first. If the run is still in progress or failed before the catalog change landed, the version may be missing.
 
 Read [how the sandbox works](docs/sandbox.md) for the two roles this repository plays and the permissions each needs.
 
