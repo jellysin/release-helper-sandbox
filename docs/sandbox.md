@@ -46,3 +46,9 @@ request it squash-merges once the forge reports it mergeable, as a consumer woul
 to ten 100-thread GraphQL pages when a pull request is `BLOCKED`, stops at the first page with an
 unresolved review thread to name the open thread URLs instead of polling until timeout, and fails naming
 the pull request when more than ten pages are all resolved.
+
+The catalog pull request comes after publication. A later cycle cannot recreate that exact import,
+so the current cycle waits through temporary review blocks and checks for open threads on its last
+poll. It merges only when GitHub reports `CLEAN`. If the block persists, follow the reported thread
+links and finish the existing pull request. The job reserves 30 minutes for API calls in addition
+to polling sleeps, recovery and other steps. Unusually slow responses can still hit the job deadline.

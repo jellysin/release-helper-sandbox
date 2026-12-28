@@ -62,7 +62,7 @@ RELEASE_TITLE = re.compile(r"chore\(main\): release \d+\.\d+\.\d+", re.ASCII)
 
 
 def worst_case_seconds(polls, run_polls, pause, leftovers):
-    """Return the longest time land.py can wait in one cycle job: resume, land, merge, land.
+    """Count polling sleeps across resume, land, merge and land. API call time is separate.
 
     resume settles at most `leftovers` PRs, each wait_for_head + runs appear + wait_for_run +
     merge_when_clean = (3 * polls + run_polls) * pause; land, merge and the second land each wait
@@ -301,9 +301,9 @@ def open_threads(number):
     raise SystemExit(f"PR #{number}: more than {THREAD_PAGES} pages of resolved review threads")
 
 
-def merge_when_clean(number):
+def merge_when_clean(number, *, wait_for_review=False):
     """Squash-merge the PR once the forge reports it CLEAN; return the merge commit."""
-    for _ in range(POLLS):
+    for poll in range(POLLS):
         state = json.loads(gh("pr", "view", str(number), "--json", "mergeStateStatus,state"))
         if state["mergeStateStatus"] == "CLEAN":
             gh("pr", "merge", str(number), "--squash", "--delete-branch")
@@ -314,7 +314,7 @@ def merge_when_clean(number):
             return merged["mergeCommit"]["oid"]
         if state["mergeStateStatus"] in ("DIRTY", "BEHIND") or state["state"] != "OPEN":
             raise SystemExit(f"PR #{number} is {state['state']} and {state['mergeStateStatus']}, not mergeable")
-        if state["mergeStateStatus"] == "BLOCKED":
+        if state["mergeStateStatus"] == "BLOCKED" and (not wait_for_review or poll == POLLS - 1):
             threads = open_threads(number)
             if threads:
                 urls = ", ".join(filter(None, threads)) or "no comment"
@@ -343,6 +343,9 @@ def land(branch, message, files):
     )
     number = url.rsplit("/", 1)[1]
     approve_and_wait(number)
+    # Resume can recover a change PR, but it does not recreate a catalog entry for a published tag.
+    if branch.endswith("-catalog") and files == ["catalog/manifest.json"]:
+        return merge_when_clean(number, wait_for_review=True)
     return merge_when_clean(number)
 
 

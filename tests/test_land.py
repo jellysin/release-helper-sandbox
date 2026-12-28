@@ -904,7 +904,7 @@ class TestCycleJobTimeout(unittest.TestCase):
         match = re.search(r"^\s*cycle:.*?^\s*timeout-minutes:\s*(\d+)", content, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(match, "timeout-minutes under cycle job not found in cycle.yml")
         timeout_minutes = int(match.group(1))
-        required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + 30 * 60
+        required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + (30 + 30) * 60
         self.assertEqual(timeout_minutes * 60, required)
         self.assertLess(timeout_minutes, 360)
         expected_comment = (
@@ -912,6 +912,7 @@ class TestCycleJobTimeout(unittest.TestCase):
             f"and RECOVERY_SECONDS ({land.RECOVERY_SECONDS // 60} minutes) plus 30"
         )
         self.assertIn(expected_comment, content)
+        self.assertIn("plus 30 for GitHub API calls", content)
 
     def test_worst_case_seconds_grows_when_run_polls_grows(self):
         """Verify worst_case_seconds increases when run_polls grows."""
@@ -1134,8 +1135,8 @@ class TestAcknowledged(unittest.TestCase):
             unittest.mock.patch("builtins.print") as mock_print,
         ):
             land.main(["acknowledged", self.SHA])
+            self.assertFalse((Path(tmpdir) / "out").exists())
         mock_api.assert_called_once_with(f"repos/{land.REPO}/commits/{self.SHA}/pulls")
-        self.assertFalse((Path(tmpdir) / "out").exists())
         self.assertTrue(any("#50" in call.args[0] for call in mock_print.call_args_list))
 
     def test_pending_raises_naming_pr_and_labels(self):
@@ -1203,6 +1204,44 @@ class TestAcknowledged(unittest.TestCase):
 
 class TestMergeWhenClean(unittest.TestCase):
     """Verify merge_when_clean surfaces unresolved review threads on BLOCKED pull requests."""
+
+    def test_catalog_waits_for_review_but_only_merges_clean(self):
+        """A transient block must not strand the catalog for an already published release."""
+        for final in ("BLOCKED", "CLEAN"):
+            blocked = json.dumps({"mergeStateStatus": "BLOCKED", "state": "OPEN"})
+            replies = ["https://github.com/example/example/pull/42", blocked]
+            if final == "CLEAN":
+                replies.extend(
+                    [
+                        json.dumps({"mergeStateStatus": final, "state": "OPEN"}),
+                        "",
+                        json.dumps({"mergeCommit": {"oid": "abc"}, "state": "MERGED"}),
+                    ]
+                )
+            else:
+                replies.append(blocked)
+            with (
+                self.subTest(final=final),
+                unittest.mock.patch.object(land, "POLLS", 2),
+                unittest.mock.patch.object(land, "api", return_value={"object": {"sha": "base"}}),
+                unittest.mock.patch.object(land.Path, "read_bytes", return_value=b"{}"),
+                unittest.mock.patch.object(land, "signed_commit"),
+                unittest.mock.patch.object(land, "approve_and_wait"),
+                unittest.mock.patch.object(land, "gh", side_effect=replies) as gh,
+                unittest.mock.patch.object(land, "open_threads", return_value=["review-url"]) as threads,
+                unittest.mock.patch.object(land.time, "sleep") as sleep,
+            ):
+                args = ("cycle/123-catalog", "title", ["catalog/manifest.json"])
+                if final == "CLEAN":
+                    self.assertEqual(land.land(*args), "abc")
+                    gh.assert_any_call("pr", "merge", "42", "--squash", "--delete-branch")
+                    threads.assert_not_called()
+                else:
+                    with self.assertRaisesRegex(SystemExit, "review-url"):
+                        land.land(*args)
+                    threads.assert_called_once_with("42")
+                    self.assertFalse(any(call.args[:2] == ("pr", "merge") for call in gh.call_args_list))
+                sleep.assert_called_once_with(land.PAUSE)
 
     @staticmethod
     def _threads_payload(nodes, has_next=False, end_cursor=None):
