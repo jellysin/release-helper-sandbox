@@ -24,12 +24,18 @@ concurrency:
   group: release-cycle
   cancel-in-progress: false
 jobs:
-  cycle:
-    name: Release cycle
+  prepare:
+    name: Recover and land the cycle change
     runs-on: ubuntu-24.04
-    # land.py's WORST_CASE_SECONDS (220 minutes) and RECOVERY_SECONDS (65 minutes) plus 30 for the other steps,
-    # plus 30 for GitHub API calls. The job deadline still bounds unusually slow responses.
-    timeout-minutes: 345
+    # 140 minutes of polling, 65 for recovery, 30 for other steps and 30 for API calls.
+    timeout-minutes: 265
+    outputs:
+      helper: ${{ steps.helper.outputs.sha }}
+      started: ${{ steps.helper.outputs.started }}
+      lookup: ${{ steps.unreleased.outcome }}
+      recovery: ${{ steps.recover.outcome }}
+      tag: ${{ steps.unreleased.outputs.tag }}
+      commit: ${{ steps.unreleased.outputs.commit }}
     permissions:
       contents: write
       actions: write
@@ -50,7 +56,9 @@ jobs:
           [[ "$helper" =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$helper" >> "$GITHUB_OUTPUT"
           echo "::notice title=release-helper::$helper"
-          echo "CYCLE_STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "CYCLE_STARTED=$started" >> "$GITHUB_ENV"
+          echo "started=$started" >> "$GITHUB_OUTPUT"
       # An earlier cycle can stop after merging a release PR and before tagging or publishing it;
       # check main's newest version without blocking the cycle on a failed lookup, recover it when
       # needed, and verify after the release-please run below that its PR was marked tagged.
@@ -81,6 +89,24 @@ jobs:
           mkdir -p cycle
           printf 'release-helper %s\ncycle run %s\n' "$HELPER" "$GITHUB_RUN_ID" > cycle/last-run.txt
           python3 .github/scripts/land.py land "cycle/$GITHUB_RUN_ID-change" "fix: release cycle of release-helper $HELPER" cycle/last-run.txt
+  cycle:
+    needs: prepare
+    name: Release cycle
+    runs-on: ubuntu-24.04
+    # 80 minutes of polling, 125 for dispatches, 76 for CI lookup and retry, 60 for other steps and API calls.
+    timeout-minutes: 345
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: write
+    env:
+      CYCLE_STARTED: ${{ needs.prepare.outputs.started }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Open the release PR with release-helper's reusable release-please workflow
         id: release-pr
         run: |
@@ -125,20 +151,20 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
           COMMIT: ${{ steps.version.outputs.commit }}
-          HELPER: ${{ steps.helper.outputs.sha }}
+          HELPER: ${{ needs.prepare.outputs.helper }}
         run: |
           .github/scripts/dispatch-run.sh prepare-release.yml main tag="$TAG" commit="$COMMIT" helper="$HELPER"
       - name: Package, attest and publish on the tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
-          HELPER: ${{ steps.helper.outputs.sha }}
+          HELPER: ${{ needs.prepare.outputs.helper }}
         run: |
           .github/scripts/dispatch-run.sh release.yml "$TAG" helper="$HELPER"
       - name: Check out the release-helper commit under test
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: jellysin/release-helper
-          ref: ${{ steps.helper.outputs.sha }}
+          ref: ${{ needs.prepare.outputs.helper }}
           path: .release-helper
           persist-credentials: false
       - name: Import the release into the catalog
@@ -166,17 +192,17 @@ jobs:
           python3 .github/scripts/land.py land "cycle/$GITHUB_RUN_ID-catalog" "chore: import $TAG into the sandbox catalog" catalog/manifest.json
       - name: Check that release-please marked the recovered release PR tagged
         id: acknowledged
-        if: steps.recover.outcome == 'success'
+        if: needs.prepare.outputs.recovery == 'success'
         continue-on-error: true
         env:
-          COMMIT: ${{ steps.unreleased.outputs.commit }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
         run: python3 .github/scripts/land.py acknowledged "$COMMIT"
       - name: Fail the cycle when unreleased lookup, recovery or acknowledgement failed
-        if: always() && (steps.unreleased.outcome == 'failure' || steps.recover.outcome == 'failure' || steps.acknowledged.outcome == 'failure')
+        if: always() && (needs.prepare.outputs.lookup == 'failure' || needs.prepare.outputs.recovery == 'failure' || steps.acknowledged.outcome == 'failure')
         env:
-          UNRELEASED: ${{ steps.unreleased.outcome }}
-          RECOVER: ${{ steps.recover.outcome }}
-          TAG: ${{ steps.unreleased.outputs.tag }}
+          UNRELEASED: ${{ needs.prepare.outputs.lookup }}
+          RECOVER: ${{ needs.prepare.outputs.recovery }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           if [[ "$UNRELEASED" == failure ]]; then
             echo "::error title=unreleased::could not check main for an unreleased version; see the unreleased step"

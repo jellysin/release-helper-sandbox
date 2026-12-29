@@ -14,8 +14,8 @@ TAGGED_STEP_NAME = "Mark the merged release PR tagged with the reusable workflow
 FAIL_STEP_NAME = "Fail the cycle when unreleased lookup, recovery or acknowledgement failed"
 ACKNOWLEDGED_STEP_NAME = "Check that release-please marked the recovered release PR tagged"
 FAIL_IF_LINE = (
-    "if: always() && (steps.unreleased.outcome == 'failure'"
-    " || steps.recover.outcome == 'failure'"
+    "if: always() && (needs.prepare.outputs.lookup == 'failure'"
+    " || needs.prepare.outputs.recovery == 'failure'"
     " || steps.acknowledged.outcome == 'failure')"
 )
 RECOVERY_STEP_ORDER = (
@@ -52,9 +52,9 @@ RECOVERY_EXACT_LINES = (
         ACKNOWLEDGED_STEP_NAME,
         (
             "id: acknowledged",
-            "if: steps.recover.outcome == 'success'",
+            "if: needs.prepare.outputs.recovery == 'success'",
             "continue-on-error: true",
-            "COMMIT: ${{ steps.unreleased.outputs.commit }}",
+            "COMMIT: ${{ needs.prepare.outputs.commit }}",
             'run: python3 .github/scripts/land.py acknowledged "$COMMIT"',
         ),
     ),
@@ -62,9 +62,9 @@ RECOVERY_EXACT_LINES = (
         FAIL_STEP_NAME,
         (
             FAIL_IF_LINE,
-            "UNRELEASED: ${{ steps.unreleased.outcome }}",
-            "RECOVER: ${{ steps.recover.outcome }}",
-            "TAG: ${{ steps.unreleased.outputs.tag }}",
+            "UNRELEASED: ${{ needs.prepare.outputs.lookup }}",
+            "RECOVER: ${{ needs.prepare.outputs.recovery }}",
+            "TAG: ${{ needs.prepare.outputs.tag }}",
             "exit 1",
         ),
     ),
@@ -92,7 +92,7 @@ EXPECTED_DISPATCHES = (
         {
             "TAG": "${{ steps.version.outputs.tag }}",
             "COMMIT": "${{ steps.version.outputs.commit }}",
-            "HELPER": "${{ steps.helper.outputs.sha }}",
+            "HELPER": "${{ needs.prepare.outputs.helper }}",
         },
         (("prepare-release.yml", "main", ("tag=$TAG", "commit=$COMMIT", "helper=$HELPER")),),
     ),
@@ -100,7 +100,7 @@ EXPECTED_DISPATCHES = (
         "Package, attest and publish on the tag",
         {
             "TAG": "${{ steps.version.outputs.tag }}",
-            "HELPER": "${{ steps.helper.outputs.sha }}",
+            "HELPER": "${{ needs.prepare.outputs.helper }}",
         },
         (("release.yml", "$TAG", ("helper=$HELPER",)),),
     ),
@@ -138,23 +138,39 @@ class TestWaitPolicy(unittest.TestCase):
                     self.assertNotRegex(text, r"\bgh\s+run\s+watch\b")
                     self.assertNotRegex(text, r"\bgh\s+workflow\s+run\b")
 
-    def test_wait_budget_within_cycle_headroom(self):
-        """Keep poll and wall-clock budgets within the cycle timeout's headroom."""
+    def test_single_wait_budget(self):
+        """Bound each wait separately from the cumulative job deadlines."""
         script = (SCRIPTS / "wait-run.sh").read_text(encoding="utf-8")
-        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         polls = re.search(r"^WAIT_POLLS=(\d+)$", script, re.MULTILINE)
         interval = re.search(r"^\s*sleep (\d+)$", script, re.MULTILINE)
         seconds = re.search(r'^WAIT_SECONDS="\$\{WAIT_SECONDS:-(\d+)\}"$', script, re.MULTILINE)
         read_seconds = re.search(r'^WAIT_READ_SECONDS="\$\{WAIT_READ_SECONDS:-(\d+)\}"$', script, re.MULTILINE)
-        headroom = re.search(r"# land\.py's WORST_CASE_SECONDS .* plus (\d+) for the other steps", cycle)
         self.assertIsNotNone(polls)
         self.assertIsNotNone(interval)
         self.assertIsNotNone(seconds)
         self.assertIsNotNone(read_seconds)
-        self.assertIsNotNone(headroom)
-        self.assertLessEqual(int(polls[1]) * int(interval[1]), int(headroom[1]) * 60)
-        self.assertLessEqual(int(seconds[1]), int(headroom[1]) * 60)
+        self.assertLessEqual(int(polls[1]) * int(interval[1]), 30 * 60)
+        self.assertLessEqual(int(seconds[1]), 30 * 60)
         self.assertLess(int(read_seconds[1]), int(seconds[1]))
+
+    def test_cycle_carries_preparation_results(self):
+        """Keep the original CI approval window, helper SHA and recovery results across jobs."""
+        workflow = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        prepare, cycle = workflow.split("\n  cycle:\n")
+        self.assertIn('echo "CYCLE_STARTED=$started" >> "$GITHUB_ENV"', prepare)
+        self.assertIn('echo "started=$started" >> "$GITHUB_OUTPUT"', prepare)
+        self.assertIn("    needs: prepare\n", cycle)
+        self.assertIn("CYCLE_STARTED: ${{ needs.prepare.outputs.started }}", cycle)
+        self.assertIn("ref: ${{ needs.prepare.outputs.helper }}", cycle)
+        for binding in (
+            "helper: ${{ steps.helper.outputs.sha }}",
+            "started: ${{ steps.helper.outputs.started }}",
+            "lookup: ${{ steps.unreleased.outcome }}",
+            "recovery: ${{ steps.recover.outcome }}",
+            "tag: ${{ steps.unreleased.outputs.tag }}",
+            "commit: ${{ steps.unreleased.outputs.commit }}",
+        ):
+            self.assertIn(binding, prepare)
 
     def test_scripts_inventory_and_executable(self):
         """Require exact shell script inventory with execute permissions."""
@@ -330,10 +346,10 @@ class TestWaitPolicy(unittest.TestCase):
 
         mutations = (
             ("if: steps.unreleased.outputs.tag != ''", "if: steps.unreleased.outcome == 'success'"),
-            ("if: steps.recover.outcome == 'success'", "if: steps.recover.outcome != 'failure'"),
+            ("if: needs.prepare.outputs.recovery == 'success'", "if: needs.prepare.outputs.recovery != 'failure'"),
             ("always() && (", "("),
-            ("steps.unreleased.outcome == 'failure' || ", ""),
-            (" || steps.recover.outcome == 'failure'", ""),
+            ("needs.prepare.outputs.lookup == 'failure' || ", ""),
+            (" || needs.prepare.outputs.recovery == 'failure'", ""),
             (" || steps.acknowledged.outcome == 'failure'", ""),
         )
         for target, replacement in mutations:

@@ -865,8 +865,8 @@ class TestApproveBothRuns(unittest.TestCase):
 class TestCycleJobTimeout(unittest.TestCase):
     """Verify cycle.yml job timeout accommodates worst-case land.py waits and step headroom."""
 
-    def _recovery_wait_from_scripts(self):
-        """Derive the longest wall-clock wait of two recovery dispatch-run.sh calls from the scripts."""
+    def _dispatch_and_wait_seconds(self):
+        """Derive the longest wall-clock wait of one dispatch and one standalone wait from the scripts."""
         scripts = Path(__file__).resolve().parent.parent / ".github" / "scripts"
         dispatch = (scripts / "dispatch-run.sh").read_text(encoding="utf-8")
         wait = (scripts / "wait-run.sh").read_text(encoding="utf-8")
@@ -879,7 +879,7 @@ class TestCycleJobTimeout(unittest.TestCase):
         wait_pause = int(re.search(r"^\s*sleep (\d+)$", wait, re.MULTILINE)[1])
         self.assertIn("(( left >= limit )) || limit=$left", wait)
         wait_wait = min(wait_seconds + wait_pause, wait_polls * (wait_read + wait_pause))
-        return 2 * (sum(dispatch_timeouts) + wait_wait)
+        return sum(dispatch_timeouts) + wait_wait, wait_wait
 
     @staticmethod
     def _check_recovery_seconds(recovery_seconds, longest_wait):
@@ -889,7 +889,7 @@ class TestCycleJobTimeout(unittest.TestCase):
 
     def test_recovery_seconds_derived_from_scripts(self):
         """Compute longest recovery wait from the shell scripts and fail when RECOVERY_SECONDS is smaller."""
-        longest = self._recovery_wait_from_scripts()
+        longest = 2 * self._dispatch_and_wait_seconds()[0]
         rounded = ((longest + 299) // 300) * 300
         self.assertGreaterEqual(land.RECOVERY_SECONDS, longest)
         self.assertEqual(land.RECOVERY_SECONDS, rounded)
@@ -897,22 +897,41 @@ class TestCycleJobTimeout(unittest.TestCase):
         self.assertFalse(self._check_recovery_seconds(longest - 1, longest))
         self.assertFalse(self._check_recovery_seconds(30 * 60, longest))
 
+    @staticmethod
+    def _find_seconds():
+        """Bound each lookup, counting a pause even on the final poll."""
+        find = (SCRIPT_PATH.parent / "find-run.sh").read_text(encoding="utf-8")
+        polls = int(re.search(r"poll<=(\d+)", find)[1])
+        read = int(re.search(r"FIND_READ_SECONDS:-(\d+)", find)[1])
+        pause = int(re.search(r"sleep (\d+)", find)[1])
+        return polls * (read + pause)
+
+    def _check_budget(self, job, polling, recovery=False):
+        dispatch, wait = self._dispatch_and_wait_seconds()
+        calls = job.count(".github/scripts/dispatch-run.sh ")
+        dispatches = calls * dispatch
+        if recovery:
+            self.assertEqual(calls, 2)
+            self.assertGreaterEqual(land.RECOVERY_SECONDS, dispatches)
+            dispatches = land.RECOVERY_SECONDS
+        required = polling + dispatches + (30 + 30) * 60  # Other steps and API calls.
+        required += job.count(".github/scripts/wait-run.sh ") * wait
+        required += job.count(".github/scripts/find-run.sh ") * self._find_seconds()
+        required += sum(map(int, re.findall(r"\b(?:timeout|sleep) (\d+)\b", job)))
+        minutes = int(re.search(r"^    timeout-minutes: (\d+)$", job, re.MULTILINE)[1])
+        self.assertLess(minutes, 360)
+        self.assertGreaterEqual(minutes * 60, required)
+
     def test_cycle_job_timeout_accommodates_worst_case_waits(self):
-        """Parse cycle.yml timeout-minutes and its comment under cycle job and verify bounds."""
-        workflow_path = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "cycle.yml"
-        content = workflow_path.read_text(encoding="utf-8")
-        match = re.search(r"^\s*cycle:.*?^\s*timeout-minutes:\s*(\d+)", content, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(match, "timeout-minutes under cycle job not found in cycle.yml")
-        timeout_minutes = int(match.group(1))
-        required = land.WORST_CASE_SECONDS + land.RECOVERY_SECONDS + (30 + 30) * 60
-        self.assertEqual(timeout_minutes * 60, required)
-        self.assertLess(timeout_minutes, 360)
-        expected_comment = (
-            f"WORST_CASE_SECONDS ({land.WORST_CASE_SECONDS // 60} minutes) "
-            f"and RECOVERY_SECONDS ({land.RECOVERY_SECONDS // 60} minutes) plus 30"
-        )
-        self.assertIn(expected_comment, content)
-        self.assertIn("plus 30 for GitHub API calls", content)
+        """Both jobs need independent headroom, including the failed CI rerun path."""
+        workflow = (SCRIPT_PATH.parent.parent / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        preparation, cycle = workflow.split("\n  cycle:\n")
+        release = 2 * (2 * land.POLLS + land.RUN_POLLS) * land.PAUSE
+        self._check_budget(cycle, release)
+        self._check_budget(preparation, land.WORST_CASE_SECONDS - release, recovery=True)
+        for job, polling, recovery in ((preparation, land.WORST_CASE_SECONDS - release, True), (cycle, release, False)):
+            with self.assertRaises(AssertionError):
+                self._check_budget(job + "\n          .github/scripts/wait-run.sh extra", polling, recovery)
 
     def test_worst_case_seconds_grows_when_run_polls_grows(self):
         """Verify worst_case_seconds increases when run_polls grows."""
