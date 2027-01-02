@@ -12,13 +12,14 @@ FAILED_READ = (1, "", "forge read failed\n")
 GH_STUB = """import json
 import sys
 import time
-from pathlib import Path
 
-directory = Path(__file__).parent
-answers = json.loads((directory / "answers.json").read_text())
-log = directory / "calls.jsonl"
-index = len(log.read_text().splitlines())
-with log.open("a") as stream:
+directory = __file__.rpartition("/")[0]
+with open(directory + "/answers.json") as stream:
+    answers = json.load(stream)
+log = directory + "/calls.jsonl"
+with open(log) as stream:
+    index = len(stream.readlines())
+with open(log, "a") as stream:
     stream.write(json.dumps(sys.argv[1:]) + "\\n")
 if index >= len(answers):
     sys.stderr.write("unexpected gh call\\n")
@@ -41,7 +42,8 @@ class RunReplay(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
-        self.write_executable("gh", f"#!{sys.executable}\n{GH_STUB}")
+        # One test starts the stub 180 times: -IS and no pathlib import keep each start short.
+        self.write_executable("gh", f"#!{sys.executable} -IS\n{GH_STUB}")
         self.write_executable("sleep", "#!/bin/sh\nexit 0\n")
         self.environment = dict(os.environ)
         self.environment.update(
