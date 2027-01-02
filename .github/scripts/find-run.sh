@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
-# find-run.sh WORKFLOW FIELD VALUE: find a dispatched run within 24 polls, each with a per-read deadline.
+# find-run.sh WORKFLOW SHA: find a dispatched run for head commit SHA within 24 polls, each with a per-read deadline.
 set -euo pipefail
 workflow="${1:-}"
-field="${2:-}"
-value="${3:-}"
+sha="${2:-}"
 FIND_READ_SECONDS="${FIND_READ_SECONDS:-30}"
-valid=false
-if [[ $# -eq 3 ]]; then
-  case "$field" in
-    displayTitle) [[ -n "$value" && "$value" != *\"* && "$value" != *\\* ]] && valid=true ;;
-    headSha) [[ "$value" =~ ^[0-9a-f]{40}$ ]] && valid=true ;;
-  esac
-fi
-[[ "$valid" == true && "$FIND_READ_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
-  echo "usage: $0 WORKFLOW {displayTitle|headSha} VALUE (FIND_READ_SECONDS must be a positive integer)" >&2
+[[ $# -eq 2 && -n "$workflow" && "$sha" =~ ^[0-9a-f]{40}$ && "$FIND_READ_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
+  echo "usage: $0 WORKFLOW SHA (SHA must be 40 lowercase hex digits; FIND_READ_SECONDS must be a positive integer)" >&2
   exit 2
 }
+filter="[.[] | select(.headSha == \"$sha\")][0].databaseId // empty"
 run=""
 for ((poll=1; poll<=24; poll++)); do
   if run="$(timeout "$FIND_READ_SECONDS" gh run list --workflow "$workflow" --event workflow_dispatch --limit 20 \
-    --json "databaseId,$field" --jq "[.[] | select(.$field == \"$value\")][0].databaseId // empty")"; then
+    --json databaseId,headSha --jq "$filter")"; then
     :
   else
     code=$?
@@ -36,5 +29,5 @@ for ((poll=1; poll<=24; poll++)); do
   fi
   (( poll == 24 )) || sleep 5
 done
-echo "no $workflow run with $field '$value' appeared" >&2
+echo "no $workflow run with headSha '$sha' appeared" >&2
 exit 1

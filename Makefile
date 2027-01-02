@@ -48,7 +48,9 @@ lint: python-env
 test: build
 	@python3 -m unittest discover -s tests
 	@actionlint
-	@bash -n .github/scripts/watch-run.sh
+	@bash -n .github/scripts/dispatch-run.sh
+	@bash -n .github/scripts/find-run.sh
+	@bash -n .github/scripts/wait-run.sh
 
 build:
 	@python3 -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])' .github/scripts/check-cycle.py
