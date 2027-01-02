@@ -10,6 +10,8 @@ usage() {
 workflow="$1"
 ref="$2"
 shift 2
+# GitHub accepts at most 25 inputs.
+(( $# <= 25 )) || usage
 inputs=()
 for arg in "$@"; do
   [[ "$arg" == *=* ]] || usage

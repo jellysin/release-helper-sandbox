@@ -271,6 +271,18 @@ def _unresolved_urls(nodes):
     return unresolved
 
 
+def _review_threads(answer, number):
+    """Return the reviewThreads page of a GraphQL answer; refuse an error or any other shape."""
+    page = answer if isinstance(answer, dict) and "errors" not in answer else None
+    for key in ("data", "repository", "pullRequest", "reviewThreads"):
+        page = page.get(key) if isinstance(page, dict) else None
+    info = page.get("pageInfo") if isinstance(page, dict) else None
+    nodes = page.get("nodes") if isinstance(page, dict) else None
+    if not isinstance(nodes, list) or not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        raise SystemExit(f"PR #{number}: malformed review thread response: {answer!r}")
+    return page
+
+
 def open_threads(number):
     """Return first-comment URLs for the first page with unresolved review threads on PR number."""
     owner, name = REPO.split("/", 1)
@@ -288,12 +300,12 @@ def open_threads(number):
         variables = {"owner": owner, "name": name, "number": int(number), "cursor": cursor}
         payload = json.dumps({"query": query, "variables": variables}).encode()
         answer = json.loads(gh("api", "graphql", "--input", "-", data=payload))
-        threads = answer["data"]["repository"]["pullRequest"]["reviewThreads"]
-        unresolved = _unresolved_urls(threads.get("nodes") or [])
+        threads = _review_threads(answer, number)
+        unresolved = _unresolved_urls(threads["nodes"])
         if unresolved:
             return unresolved
-        page_info = threads.get("pageInfo") or {}
-        if not page_info.get("hasNextPage"):
+        page_info = threads["pageInfo"]
+        if page_info["hasNextPage"] is False:
             return []
         cursor = page_info.get("endCursor")
         if not isinstance(cursor, str) or not cursor:
@@ -478,7 +490,12 @@ def unreleased():
     refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}")
     if not isinstance(refs, list) or not all(isinstance(item, dict) for item in refs):
         raise SystemExit(f"malformed tag list for {tag}: {refs!r}")
-    tagged = any(item.get("ref") == f"refs/tags/{tag}" for item in refs)
+    targets = [item.get("object") for item in refs if item.get("ref") == f"refs/tags/{tag}"]
+    tagged = bool(targets)
+    # prepare creates a lightweight tag, so the ref itself names the commit. A tag cannot be moved here.
+    for target in targets:
+        if not isinstance(target, dict) or target.get("type") != "commit" or target.get("sha") != commit:
+            raise SystemExit(f"{tag} names {target!r}, not {commit}, which records that version on main")
     if tagged and _release_published(tag):
         print(f"{tag} is tagged and published, nothing to recover")
         return

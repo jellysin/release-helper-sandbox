@@ -162,10 +162,14 @@ class TestRunScripts(RunReplay):
 
     def test_wait_wall_clock_stop(self):
         """Stop slow successful reads at the wall-clock budget before poll exhaustion."""
-        self.environment["WAIT_SECONDS"] = "2"
+        self.environment["WAIT_SECONDS"] = "3"
+        started = time.monotonic()
         result, calls = self.replay("wait-run.sh", [(*PENDING, 1.2)] * 5, "123")
+        elapsed = time.monotonic() - started
         self.assertEqual(result.returncode, 1)
-        self.assertIn("within 180 polls or 2 seconds", result.stderr)
+        self.assertIn("within 180 polls or 3 seconds", result.stderr)
+        # Bash counts whole seconds, so a budget of 3 ends after more than 2 and one read takes 1.2.
+        self.assertGreater(elapsed, 2)
         self.assertGreater(len(calls), 0)
         self.assertLessEqual(len(calls), 3)
         self.assertEqual(calls, [VIEW] * len(calls))
@@ -412,6 +416,7 @@ class TestRunScripts(RunReplay):
             ("prepare-release.yml", "main", "bad[name]=value"),
             ("prepare-release.yml", "main", "bad name=value"),
             ("prepare-release.yml", "main", "--ref", "main"),
+            ("prepare-release.yml", "main", *[f"name{index}=value" for index in range(26)]),
         )
         for args in invalid:
             with self.subTest(args=args):

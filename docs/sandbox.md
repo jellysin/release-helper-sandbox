@@ -25,15 +25,18 @@ release-helper's consumers pin. The workflows under `.github/workflows` hold the
 
 Before opening new changes, `.github/workflows/cycle.yml` runs `.github/scripts/land.py unreleased` to
 check only the newest version on `main` (`version.txt`) for a missing tag, checking for a published
-release only when that tag already exists, and dispatches tag preparation and publication through
+release only when that tag already exists. A tag that names anything but the version commit fails the
+lookup. When the tag or the release is missing, it dispatches tag preparation and publication through
 `.github/scripts/dispatch-run.sh` (using GitHub's workflow dispatch `return_run_details=true` response
-and `.github/scripts/wait-run.sh`) when either is missing. When recovery succeeds, the release-please
+and `.github/scripts/wait-run.sh`). When recovery succeeds, the release-please
 run later in the cycle marks that release PR tagged too, and `.github/scripts/land.py acknowledged`
 checks that the recovered release PR carries `autorelease: tagged` without `autorelease: pending`. A
 failed lookup, recovery or acknowledgement check does not stop the rest of the cycle, and the final step
 turns the cycle red (naming the tag when recovery or acknowledgement failed). If only the publication is
-missing, the cycle still releases a new version. If the tag is missing, release-please opens no further
-release PR until that tag exists.
+missing, the cycle still releases a new version: publication runs the workflow file its tag records, so
+no later commit can repair a tag with a broken file, and waiting for it would stop every later cycle.
+That version then stays unpublished, and the red cycle that names it is the record. If the tag is
+missing, release-please opens no further release PR until that tag exists.
 If preparation stops after a failed unreleased lookup or after finding an unfinished release, its
 last step reports the problem before the dependent cycle job is skipped.
 

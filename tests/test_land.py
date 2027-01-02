@@ -974,6 +974,11 @@ class TestUnreleased(unittest.TestCase):
         """Encode a GraphQL repository release response payload for gh stubbing."""
         return json.dumps({"data": {"repository": {"release": release}}})
 
+    @staticmethod
+    def _tag(sha, kind="commit"):
+        """Encode the tag listing for v1.2.3 that names sha."""
+        return [{"ref": "refs/tags/v1.2.3", "object": {"type": kind, "sha": sha}}]
+
     def _run(self, commits, content_obj=None, refs=None, graphql_raw=None, forbid_graphql=False):
         """Execute land.unreleased() against mocked REST and GraphQL calls and return trace details."""
         sha = commits[0].get("sha", "") if commits else ""
@@ -1038,7 +1043,7 @@ class TestUnreleased(unittest.TestCase):
     def test_tag_with_null_release_writes_tag_and_commit(self):
         """Write exact tag and commit output when the tag exists and GraphQL release is null."""
         sha = "9" * 40
-        refs = [{"ref": "refs/tags/v1.2.3"}]
+        refs = self._tag(sha)
         out, messages, api_paths, graphql_calls = self._run(
             [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release(None)
         )
@@ -1050,7 +1055,7 @@ class TestUnreleased(unittest.TestCase):
     def test_tag_with_draft_only_writes_tag_and_commit(self):
         """Write exact tag and commit output when the tag exists but its release is still a draft."""
         sha = "b" * 40
-        refs = [{"ref": "refs/tags/v1.2.3"}]
+        refs = self._tag(sha)
         out, messages, api_paths, graphql_calls = self._run(
             [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release({"isDraft": True})
         )
@@ -1062,7 +1067,7 @@ class TestUnreleased(unittest.TestCase):
     def test_tagged_and_published_writes_nothing(self):
         """Write no output when the exact tag exists and GraphQL isDraft is exactly false."""
         sha = "c" * 40
-        refs = [{"ref": "refs/tags/v1.2.3"}]
+        refs = self._tag(sha)
         out, messages, api_paths, graphql_calls = self._run(
             [{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=self._graphql_release({"isDraft": False})
         )
@@ -1092,7 +1097,7 @@ class TestUnreleased(unittest.TestCase):
     def test_refuses_malformed_graphql_release_answers(self):
         """Exit when the GraphQL release response is malformed or isDraft is not a boolean."""
         sha = "8" * 40
-        refs = [{"ref": "refs/tags/v1.2.3"}]
+        refs = self._tag(sha)
         malformed = (
             "not-json",
             "null",
@@ -1114,6 +1119,14 @@ class TestUnreleased(unittest.TestCase):
         for raw in malformed:
             with self.subTest(raw=raw), self.assertRaises(SystemExit):
                 self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=raw)
+
+    def test_refuses_tag_that_names_another_object(self):
+        """Exit before the publication check when the tag does not name the version commit."""
+        sha = "6" * 40
+        bare = [{"ref": "refs/tags/v1.2.3"}]
+        for refs in (self._tag("5" * 40), self._tag(sha, "tag"), self._tag(None), bare):
+            with self.subTest(refs=refs), self.assertRaisesRegex(SystemExit, f"v1.2.3 names .*, not {sha}"):
+                self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, forbid_graphql=True)
 
     def test_refuses_malformed_tag_list(self):
         """Exit instead of reading an unusable tag answer as a missing tag."""
@@ -1496,6 +1509,29 @@ class TestMergeWhenClean(unittest.TestCase):
             [call["variables"]["cursor"] for call in calls],
             [None, *[f"cursor-{index}" for index in range(1, 10)]],
         )
+
+    def test_open_threads_malformed_answer_names_pr(self):
+        """Name the PR for an error answer or a missing level instead of a bare traceback."""
+        valid = json.loads(self._threads_payload([], has_next=False, end_cursor=None))
+        threads = {"nodes": [], "pageInfo": {"hasNextPage": None}}
+        malformed = (
+            None,
+            [],
+            {"data": None},
+            {"data": {"repository": None}},
+            {"data": {"repository": {"pullRequest": None}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": None}}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}},
+            {"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}},
+            {**valid, "errors": [{"message": "failed"}]},
+        )
+        for answer in malformed:
+            with (
+                self.subTest(answer=answer),
+                unittest.mock.patch.object(land, "gh", return_value=json.dumps(answer)),
+                self.assertRaisesRegex(SystemExit, "PR #42: malformed review thread response"),
+            ):
+                land.open_threads(42)
 
     def test_open_threads_ten_pages_ending_cleanly_returns_empty(self):
         """Return empty list when the tenth resolved page reports hasNextPage false."""
