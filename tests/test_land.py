@@ -1203,6 +1203,18 @@ class TestAcknowledged(unittest.TestCase):
                     land.acknowledged(self.SHA)
                 self.assertIn(self.SHA, str(ctx.exception))
 
+    def test_malformed_commit_or_pull_list_raises(self):
+        """Refuse an invalid commit before any read, and an answer that is no list."""
+        for commit in ("bad", "A" * 40, "a" * 41, None):
+            with self.subTest(commit=commit), unittest.mock.patch.object(land, "api") as mock_api:
+                with self.assertRaisesRegex(SystemExit, "invalid release commit SHA"):
+                    land.acknowledged(commit)
+                mock_api.assert_not_called()
+        for pulls in (None, {}, "", {"message": "failed"}):
+            with self.subTest(pulls=pulls), unittest.mock.patch.object(land, "api", return_value=pulls):
+                with self.assertRaisesRegex(SystemExit, "malformed pull request list"):
+                    land.acknowledged(self.SHA)
+
     def test_full_page_raises(self):
         """Refuse a full page even when it holds the release PR, and accept one entry less."""
         other = self._pr(number=56, sha="b" * 40)

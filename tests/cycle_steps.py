@@ -59,6 +59,10 @@ def cycle_steps(content):
             else:
                 current_name = stripped.removeprefix("- ").strip()
             current_lines = [raw]
+        elif stripped and len(raw) - len(raw.lstrip()) < 6:
+            if current_name is not None:
+                steps.append((current_name, "\n".join(current_lines)))
+            current_name = None
         elif current_name is not None:
             current_lines.append(raw)
     if current_name is not None:

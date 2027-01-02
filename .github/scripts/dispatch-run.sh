@@ -18,9 +18,10 @@ for arg in "$@"; do
   [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]] || usage
   inputs+=(-f "inputs[$name]=$value")
 done
+# Bash before 4.4 calls an empty array unbound under set -u, hence the ${inputs[@]+...} form.
 run=""
 if ! run="$(timeout 60 gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
-  -f ref="$ref" -F return_run_details=true "${inputs[@]}" --jq .workflow_run_id)"; then
+  -f ref="$ref" -F return_run_details=true ${inputs[@]+"${inputs[@]}"} --jq .workflow_run_id)"; then
   echo "failed to dispatch $workflow" >&2
   exit 1
 fi

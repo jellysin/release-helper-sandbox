@@ -426,6 +426,15 @@ class TestWaitPolicy(unittest.TestCase):
             self.assertNotEqual(mutated, cycle)
             self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
 
+    def test_steps_end_at_the_next_job(self):
+        """Keep keys of a following job header out of the last step before it."""
+        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        header = "\n  cycle:\n"
+        changed = cycle.replace(header, f"{header}    defaults:\n      run:\n        shell: bash\n", 1)
+        self.assertNotEqual(changed, cycle)
+        self.assertEqual(cycle_steps(changed), cycle_steps(cycle))
+        self.assertNotIn("cycle:", dict(cycle_steps(cycle))[PREP_STOP_STEP_NAME].splitlines()[-1])
+
     def test_cycle_preparation_failure_condition_mutations(self):
         """Reject weakened preparation diagnostics or a diagnostic moved to cycle."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
