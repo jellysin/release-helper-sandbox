@@ -53,7 +53,7 @@ class TestTrackedFiles(unittest.TestCase):
             run_git(folder, "init", "--quiet")
             for name in ("a.py", "a.pyc"):
                 Path(folder, name).write_bytes(b"")
-            run_git(folder, "add", "a.py")
+            run_git(folder, "add", "--force", "a.py")
             self.assertEqual(bytecode(tracked(folder)), [])
             run_git(folder, "add", "--force", "a.pyc")
             self.assertEqual(bytecode(tracked(folder)), ["a.pyc"])
