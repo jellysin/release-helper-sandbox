@@ -13,17 +13,35 @@ RECOVER_STEP_NAME = "Recover that release: tag, draft, publication"
 TAGGED_STEP_NAME = "Mark the merged release PR tagged with the reusable workflow"
 FAIL_STEP_NAME = "Fail the cycle when unreleased lookup, recovery or acknowledgement failed"
 ACKNOWLEDGED_STEP_NAME = "Check that release-please marked the recovered release PR tagged"
+LAND_STEP_NAME = "Land a releasable change through a pull request"
+PREP_STOP_STEP_NAME = "Name the unfinished release when preparation stops"
+PREP_STOP_IF = (
+    "(failure() || cancelled()) && (steps.unreleased.outcome == 'failure' || steps.unreleased.outputs.tag != '')"
+)
 FAIL_IF_LINE = (
     "if: always() && (needs.prepare.outputs.lookup == 'failure'"
     " || needs.prepare.outputs.recovery == 'failure'"
     " || steps.acknowledged.outcome == 'failure')"
+)
+LOOKUP_ERROR = "::error title=unreleased::could not check main for an unreleased version; see the unreleased step"
+RECOVERY_ERROR = (
+    "::error title=recovery::v1.2.3 was merged earlier and could not be tagged and published; see the recovery step"
+)
+FINAL_ACK_ERROR = (
+    "::error title=acknowledged::v1.2.3 was recovered, but its release PR was not marked "
+    "autorelease: tagged; see the acknowledged step"
+)
+PREP_ACK_ERROR = (
+    "::error title=acknowledged::v1.2.3 was recovered, but preparation stopped before the check "
+    "that its release PR is marked autorelease: tagged"
 )
 RECOVERY_STEP_ORDER = (
     "Resolve the release-helper commit under test",
     FIND_STEP_NAME,
     RECOVER_STEP_NAME,
     "Resume a cycle pull request an earlier cycle left open",
-    "Land a releasable change through a pull request",
+    LAND_STEP_NAME,
+    PREP_STOP_STEP_NAME,
     "Prepare the tag and the draft",
     "Package, attest and publish on the tag",
     TAGGED_STEP_NAME,
@@ -34,39 +52,57 @@ RECOVERY_STEP_ORDER = (
 RECOVERY_EXACT_LINES = (
     (
         FIND_STEP_NAME,
-        (
-            "id: unreleased",
-            "continue-on-error: true",
-            "run: python3 .github/scripts/land.py unreleased",
-        ),
+        {"id": "unreleased", "continue-on-error": "true", "run": "python3 .github/scripts/land.py unreleased"},
+        {},
+        (),
     ),
     (
         RECOVER_STEP_NAME,
-        (
-            "id: recover",
-            "if: steps.unreleased.outputs.tag != ''",
-            "continue-on-error: true",
-        ),
+        {
+            "id": "recover",
+            "if": "steps.unreleased.outputs.tag != ''",
+            "continue-on-error": "true",
+            "env": "",
+            "run": "|",
+        },
+        {
+            "TAG": "${{ steps.unreleased.outputs.tag }}",
+            "COMMIT": "${{ steps.unreleased.outputs.commit }}",
+            "HELPER": "${{ steps.helper.outputs.sha }}",
+        },
+        (),
+    ),
+    (
+        PREP_STOP_STEP_NAME,
+        {"if": PREP_STOP_IF, "env": "", "run": "|"},
+        {
+            "UNRELEASED": "${{ steps.unreleased.outcome }}",
+            "RECOVER": "${{ steps.recover.outcome }}",
+            "TAG": "${{ steps.unreleased.outputs.tag }}",
+        },
+        ('elif [[ "$RECOVER" != success ]]; then',),
     ),
     (
         ACKNOWLEDGED_STEP_NAME,
-        (
-            "id: acknowledged",
-            "if: needs.prepare.outputs.recovery == 'success'",
-            "continue-on-error: true",
-            "COMMIT: ${{ needs.prepare.outputs.commit }}",
-            'run: python3 .github/scripts/land.py acknowledged "$COMMIT"',
-        ),
+        {
+            "id": "acknowledged",
+            "if": "needs.prepare.outputs.recovery == 'success'",
+            "continue-on-error": "true",
+            "env": "",
+            "run": 'python3 .github/scripts/land.py acknowledged "$COMMIT"',
+        },
+        {"COMMIT": "${{ needs.prepare.outputs.commit }}"},
+        (),
     ),
     (
         FAIL_STEP_NAME,
-        (
-            FAIL_IF_LINE,
-            "UNRELEASED: ${{ needs.prepare.outputs.lookup }}",
-            "RECOVER: ${{ needs.prepare.outputs.recovery }}",
-            "TAG: ${{ needs.prepare.outputs.tag }}",
-            "exit 1",
-        ),
+        {"if": FAIL_IF_LINE.removeprefix("if: "), "env": "", "run": "|"},
+        {
+            "UNRELEASED": "${{ needs.prepare.outputs.lookup }}",
+            "RECOVER": "${{ needs.prepare.outputs.recovery }}",
+            "TAG": "${{ needs.prepare.outputs.tag }}",
+        },
+        ("exit 1",),
     ),
 )
 EXPECTED_DISPATCHES = (
@@ -221,6 +257,19 @@ class TestWaitPolicy(unittest.TestCase):
         return env
 
     @staticmethod
+    def _step_keys(step_block):
+        """Return only keys declared at the eight-space step level."""
+        keys = {}
+        for line in step_block.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if len(line) - len(line.lstrip()) != 8 or ":" not in line:
+                continue
+            key, value = line.strip().split(":", 1)
+            keys[key.strip()] = value.strip()
+        return keys
+
+    @staticmethod
     def _step_dispatches(step_block):
         """Extract parsed (workflow, ref, inputs) tuples for dispatch-run.sh lines in a step."""
         calls = []
@@ -298,15 +347,39 @@ class TestWaitPolicy(unittest.TestCase):
         self.assertNotEqual(plain_workflow_run, cycle)
         self.assertNotEqual(self._validate_cycle_dispatches(plain_workflow_run), [])
 
-    @staticmethod
-    def _missing_exact_lines(by_name, required_lines):
-        """Return missing exact stripped lines across named steps."""
+    @classmethod
+    def _recovery_step_errors(cls, content, by_name):
+        """Compare step keys, whole env mappings, and required script lines."""
         errors = []
-        for name, expected_lines in required_lines:
-            present = {line.strip() for line in by_name[name].splitlines()}
-            for expected in expected_lines:
-                if expected not in present:
-                    errors.append(f"{name}: missing exact line {expected}")
+        for name, expected_keys, expected_env, expected_run in RECOVERY_EXACT_LINES:
+            block = by_name[name]
+            keys = cls._step_keys(block)
+            if keys != expected_keys:
+                errors.append(f"{name}: step keys {keys} != {expected_keys}")
+            env = cls._step_env(block)
+            if env != expected_env:
+                errors.append(f"{name}: env {env} != {expected_env}")
+            if expected_run:
+                try:
+                    run_lines = {line.strip() for line in extract_step_run(content, name).splitlines()}
+                except AssertionError:
+                    errors.append(f"{name}: run script missing")
+                    continue
+                for expected in expected_run:
+                    if expected not in run_lines:
+                        errors.append(f"{name}: missing run line {expected}")
+        return errors
+
+    @staticmethod
+    def _misplaced_tolerance(steps):
+        """Name steps that carry continue-on-error anywhere but at the step level or in a comment."""
+        errors = []
+        for name, block in steps:
+            for line in block.splitlines():
+                if "continue-on-error" not in line or line.lstrip().startswith("#"):
+                    continue
+                if not line.startswith("        continue-on-error: "):
+                    errors.append(f"{name}: misplaced continue-on-error text")
         return errors
 
     @classmethod
@@ -317,13 +390,19 @@ class TestWaitPolicy(unittest.TestCase):
         by_name = dict(steps)
         if not all(name in by_name for name in RECOVERY_STEP_ORDER):
             return ["missing expected cycle step"]
-        errors = cls._missing_exact_lines(by_name, RECOVERY_EXACT_LINES)
-        continue_steps = [name for name, block in steps if "continue-on-error: true" in block]
+        errors = cls._recovery_step_errors(content, by_name)
+        continue_steps = [name for name, block in steps if "continue-on-error" in cls._step_keys(block)]
         if continue_steps != [FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME]:
             errors.append(f"unexpected continue-on-error steps: {continue_steps}")
+        errors += cls._misplaced_tolerance(steps)
         indices = [names.index(name) for name in RECOVERY_STEP_ORDER]
         if indices != sorted(indices):
             errors.append("cycle steps out of order")
+        if names.index(PREP_STOP_STEP_NAME) != names.index(LAND_STEP_NAME) + 1:
+            errors.append("preparation failure step must immediately follow the cycle change")
+        prepare, _ = content.split("\n  cycle:\n")
+        if cls._cycle_steps(prepare)[-1][0] != PREP_STOP_STEP_NAME:
+            errors.append("preparation failure step must be last in prepare")
         if names[-2:] != [ACKNOWLEDGED_STEP_NAME, FAIL_STEP_NAME]:
             errors.append("acknowledged and failure steps must be the final two steps in order")
         return errors
@@ -333,9 +412,7 @@ class TestWaitPolicy(unittest.TestCase):
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         self.assertEqual(self._validate_cycle_recovery(cycle), [])
         by_name = dict(self._cycle_steps(cycle))
-        find_name = "Find a merged release an earlier cycle left without its tag or its publication"
-        recover_name = "Recover that release: tag, draft, publication"
-        for step_name in (find_name, recover_name, ACKNOWLEDGED_STEP_NAME):
+        for step_name in (FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
             dropped = cycle.replace(
                 by_name[step_name],
                 by_name[step_name].replace("        continue-on-error: true\n", "", 1),
@@ -360,7 +437,7 @@ class TestWaitPolicy(unittest.TestCase):
 
         catalog_name = "Land the catalog through a pull request"
         for first, second in (
-            (find_name, "Resume a cycle pull request an earlier cycle left open"),
+            (FIND_STEP_NAME, "Resume a cycle pull request an earlier cycle left open"),
             ("Mark the merged release PR tagged with the reusable workflow", ACKNOWLEDGED_STEP_NAME),
             (catalog_name, ACKNOWLEDGED_STEP_NAME),
             (ACKNOWLEDGED_STEP_NAME, FAIL_STEP_NAME),
@@ -370,18 +447,74 @@ class TestWaitPolicy(unittest.TestCase):
             swapped = swapped.replace("PLACEHOLDER", by_name[second], 1)
             self.assertNotEqual(self._validate_cycle_recovery(swapped), [])
 
-    @unittest.skipUnless(BASH, "bash is not on PATH; shell scripts require bash")
-    def test_cycle_final_failure_step_cases(self):
-        """Execute the final failure step across unreleased, recovery, and acknowledgement failures."""
+    def test_cycle_recovery_rejects_misplaced_step_keys(self):
+        """Reject tolerant and conditional keys moved into a step's environment."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
-        script = extract_step_run(cycle, FAIL_STEP_NAME)
-        cases = (
-            ({"UNRELEASED": "failure", "RECOVER": "skipped", "TAG": ""}, False),
-            ({"UNRELEASED": "success", "RECOVER": "failure", "TAG": "v1.2.3"}, True),
-            ({"UNRELEASED": "success", "RECOVER": "success", "TAG": "v1.2.3"}, True),
+        by_name = dict(self._cycle_steps(cycle))
+        for name in (FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
+            with self.subTest(name=name, key="continue-on-error"):
+                block = by_name[name].replace("        continue-on-error: true\n", "", 1)
+                if name == FIND_STEP_NAME:
+                    block = block.replace(
+                        "        run: ", "        env:\n          continue-on-error: true\n        run: ", 1
+                    )
+                else:
+                    block = block.replace("        env:\n", "        env:\n          continue-on-error: true\n", 1)
+                mutated = cycle.replace(by_name[name], block, 1)
+                self.assertNotEqual(mutated, cycle)
+                self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
+        for name in (RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
+            with self.subTest(name=name, key="if"):
+                condition = self._step_keys(by_name[name])["if"]
+                block = by_name[name].replace(f"        if: {condition}\n", "", 1)
+                block = block.replace("        env:\n", f"        env:\n          if: {condition}\n", 1)
+                mutated = cycle.replace(by_name[name], block, 1)
+                self.assertNotEqual(mutated, cycle)
+                self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
+        with self.subTest(name=RECOVER_STEP_NAME, key="quoted script text"):
+            target = "        run: |\n          .github/scripts/dispatch-run.sh prepare-release.yml"
+            replacement = '        run: |\n          echo "# continue-on-error: true"\n'
+            replacement += "          .github/scripts/dispatch-run.sh prepare-release.yml"
+            mutated = cycle.replace(target, replacement, 1)
+            self.assertNotEqual(mutated, cycle)
+            self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
+
+    def test_cycle_preparation_failure_condition_mutations(self):
+        """Reject weakened preparation diagnostics or a diagnostic moved to cycle."""
+        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        prepare, cycle_job = cycle.split("\n  cycle:\n")
+        block = dict(self._cycle_steps(prepare))[PREP_STOP_STEP_NAME]
+        mutations = (
+            ("failure() || cancelled()", "failure()"),
+            ("failure() || cancelled()", "always()"),
+            (" || steps.unreleased.outputs.tag != ''", ""),
+            ("steps.unreleased.outcome == 'failure' || ", ""),
         )
+        for target, replacement in mutations:
+            with self.subTest(target=target, replacement=replacement):
+                mutated = cycle.replace(block, block.replace(target, replacement, 1), 1)
+                self.assertNotEqual(mutated, cycle)
+                self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
+        moved = prepare.replace(block, "", 1) + "\n  cycle:\n"
+        moved += cycle_job.replace(
+            "      - name: Open the release PR", block + "\n      - name: Open the release PR", 1
+        )
+        self.assertNotEqual(moved, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(moved), [])
+        inserted = cycle.replace(
+            f"      - name: {PREP_STOP_STEP_NAME}",
+            "      - name: Unexpected preparation step\n        run: echo unexpected\n"
+            f"      - name: {PREP_STOP_STEP_NAME}",
+            1,
+        )
+        self.assertNotEqual(inserted, cycle)
+        self.assertNotEqual(self._validate_cycle_recovery(inserted), [])
+
+    def _assert_failure_step_cases(self, cycle, step_name, cases, expected_returncode):
+        """Run one workflow diagnostic and require its distinct exact error lines."""
+        script = extract_step_run(cycle, step_name)
         seen_lines = []
-        for env_overrides, expects_tag in cases:
+        for env_overrides, expected_line in cases:
             with self.subTest(env=env_overrides):
                 env = dict(os.environ, **env_overrides)
                 # Fixed bash from shutil.which, argument list, no shell, workflow run block under test.
@@ -392,16 +525,39 @@ class TestWaitPolicy(unittest.TestCase):
                     text=True,
                     timeout=10,
                 )
-                self.assertEqual(res.returncode, 1)
+                self.assertEqual(res.returncode, expected_returncode)
                 lines = [line for line in res.stdout.splitlines() if line.strip()]
                 self.assertEqual(len(lines), 1)
                 self.assertTrue(lines[0].startswith("::error "))
-                if expects_tag:
+                self.assertEqual(lines[0], expected_line)
+                if env_overrides["TAG"]:
                     self.assertIn("v1.2.3", lines[0])
                 else:
                     self.assertNotIn("v1.2.3", lines[0])
                 seen_lines.append(lines[0])
         self.assertEqual(len(set(seen_lines)), 3)
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; shell scripts require bash")
+    def test_cycle_final_failure_step_cases(self):
+        """Execute the cycle failure step across lookup, recovery, and acknowledgement failures."""
+        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        cases = (
+            ({"UNRELEASED": "failure", "RECOVER": "skipped", "TAG": ""}, LOOKUP_ERROR),
+            ({"UNRELEASED": "success", "RECOVER": "failure", "TAG": "v1.2.3"}, RECOVERY_ERROR),
+            ({"UNRELEASED": "success", "RECOVER": "success", "TAG": "v1.2.3"}, FINAL_ACK_ERROR),
+        )
+        self._assert_failure_step_cases(cycle, FAIL_STEP_NAME, cases, 1)
+
+    @unittest.skipUnless(BASH, "bash is not on PATH; shell scripts require bash")
+    def test_cycle_preparation_failure_step_cases(self):
+        """Execute the preparation diagnostic across lookup, recovery, and later failures."""
+        cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
+        cases = (
+            ({"UNRELEASED": "failure", "RECOVER": "skipped", "TAG": ""}, LOOKUP_ERROR),
+            ({"UNRELEASED": "success", "RECOVER": "failure", "TAG": "v1.2.3"}, RECOVERY_ERROR),
+            ({"UNRELEASED": "success", "RECOVER": "success", "TAG": "v1.2.3"}, PREP_ACK_ERROR),
+        )
+        self._assert_failure_step_cases(cycle, PREP_STOP_STEP_NAME, cases, 0)
 
 
 if __name__ == "__main__":

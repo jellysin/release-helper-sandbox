@@ -89,6 +89,22 @@ jobs:
           mkdir -p cycle
           printf 'release-helper %s\ncycle run %s\n' "$HELPER" "$GITHUB_RUN_ID" > cycle/last-run.txt
           python3 .github/scripts/land.py land "cycle/$GITHUB_RUN_ID-change" "fix: release cycle of release-helper $HELPER" cycle/last-run.txt
+      # A failed or timed-out prepare skips cycle, so name its unfinished release here.
+      # A tolerated failure alone does not make failure() true, so cycle's final step does not repeat this.
+      - name: Name the unfinished release when preparation stops
+        if: (failure() || cancelled()) && (steps.unreleased.outcome == 'failure' || steps.unreleased.outputs.tag != '')
+        env:
+          UNRELEASED: ${{ steps.unreleased.outcome }}
+          RECOVER: ${{ steps.recover.outcome }}
+          TAG: ${{ steps.unreleased.outputs.tag }}
+        run: |
+          if [[ "$UNRELEASED" == failure ]]; then
+            echo "::error title=unreleased::could not check main for an unreleased version; see the unreleased step"
+          elif [[ "$RECOVER" != success ]]; then
+            echo "::error title=recovery::$TAG was merged earlier and could not be tagged and published; see the recovery step"
+          else
+            echo "::error title=acknowledged::$TAG was recovered, but preparation stopped before the check that its release PR is marked autorelease: tagged"
+          fi
   cycle:
     needs: prepare
     name: Release cycle

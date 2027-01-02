@@ -34,6 +34,8 @@ failed lookup, recovery or acknowledgement check does not stop the rest of the c
 turns the cycle red (naming the tag when recovery or acknowledgement failed). If only the publication is
 missing, the cycle still releases a new version. If the tag is missing, release-please opens no further
 release PR until that tag exists.
+If preparation stops after a failed unreleased lookup or after finding an unfinished release, its
+last step reports the problem before the dependent cycle job is skipped.
 
 ## Write access
 
