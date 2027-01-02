@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.179](https://github.com/jellysin/release-helper-sandbox/compare/v0.1.178...v0.1.179) (2027-01-02)
+
+
+### Bug Fixes
+
+* release cycle of release-helper 9a28b7afe81b139cfa2a4779ddcaae365e7203aa ([#638](https://github.com/jellysin/release-helper-sandbox/issues/638)) ([fa27552](https://github.com/jellysin/release-helper-sandbox/commit/fa275528755fcbfe427d0df1148b10b1813d18d4))
+
 ## [0.1.178](https://github.com/jellysin/release-helper-sandbox/compare/v0.1.177...v0.1.178) (2027-01-02)
 
 
