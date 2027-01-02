@@ -3,6 +3,8 @@ bin/
 *.out
 .DS_Store
 .venv/
+__pycache__/
+*.pyc
 
 # BEGIN praetor private artifacts (praetorctl adopt)
 .workingdir/
