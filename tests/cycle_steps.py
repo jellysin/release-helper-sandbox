@@ -1,5 +1,6 @@
 """Read the literal steps of the sandbox release workflow for replay tests."""
 
+import shlex
 import shutil
 import textwrap
 from pathlib import Path
@@ -42,3 +43,68 @@ def extract_step_run(content, name):
     if run_indent is None or not script.strip():
         raise AssertionError(f"run block not found for step: {name}")
     return script
+
+
+def cycle_steps(content):
+    """Parse step blocks under cycle.yml into (name, raw_block) pairs."""
+    steps = []
+    current_name, current_lines = None, []
+    for raw in content.splitlines():
+        stripped = raw.strip()
+        if raw.startswith("      - "):
+            if current_name is not None:
+                steps.append((current_name, "\n".join(current_lines)))
+            if raw.startswith("      - name:"):
+                current_name = stripped.removeprefix("- name:").strip().strip("'\"")
+            else:
+                current_name = stripped.removeprefix("- ").strip()
+            current_lines = [raw]
+        elif current_name is not None:
+            current_lines.append(raw)
+    if current_name is not None:
+        steps.append((current_name, "\n".join(current_lines)))
+    return steps
+
+
+def step_env(step_block):
+    """Parse the env mapping of one cycle.yml step block."""
+    env, in_env = {}, False
+    for line in step_block.splitlines()[1:]:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 8:
+            in_env = line.strip() == "env:"
+        elif in_env and indent == 10 and ":" in line:
+            key, value = line.strip().split(":", 1)
+            env[key.strip()] = value.strip()
+    return env
+
+
+def step_keys(step_block):
+    """Return only keys declared at the eight-space step level."""
+    keys = {}
+    for line in step_block.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip()) != 8 or ":" not in line:
+            continue
+        key, value = line.strip().split(":", 1)
+        keys[key.strip()] = value.strip()
+    return keys
+
+
+def step_dispatches(step_block):
+    """Extract parsed (workflow, ref, inputs) tuples for dispatch-run.sh lines in a step."""
+    calls = []
+    for line in step_block.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "dispatch-run.sh" in stripped:
+            tokens = shlex.split(stripped)
+            if tokens[:1] != [".github/scripts/dispatch-run.sh"] or len(tokens) < 3:
+                calls.append(("INVALID", stripped, ()))
+            else:
+                calls.append((tokens[1], tokens[2], tuple(tokens[3:])))
+    return tuple(calls)

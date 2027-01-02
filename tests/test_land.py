@@ -1115,6 +1115,12 @@ class TestUnreleased(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(SystemExit):
                 self._run([{"sha": sha}], self._b64("1.2.3\n"), refs=refs, graphql_raw=raw)
 
+    def test_refuses_malformed_tag_list(self):
+        """Exit instead of reading an unusable tag answer as a missing tag."""
+        for refs in (None, {}, "", ["refs/tags/v1.2.3"]):
+            with self.subTest(refs=refs), self.assertRaisesRegex(SystemExit, "malformed tag list for v1.2.3"):
+                self._run([{"sha": "7" * 40}], self._b64("1.2.3\n"), refs=refs, forbid_graphql=True)
+
     def test_refuses_missing_commit_bad_sha_or_bad_version(self):
         """Refuse empty commit lists, non-40-hex SHAs, and malformed version strings."""
         good_sha = "e" * 40
@@ -1155,7 +1161,7 @@ class TestAcknowledged(unittest.TestCase):
         ):
             land.main(["acknowledged", self.SHA])
             self.assertFalse((Path(tmpdir) / "out").exists())
-        mock_api.assert_called_once_with(f"repos/{land.REPO}/commits/{self.SHA}/pulls")
+        mock_api.assert_called_once_with(f"repos/{land.REPO}/commits/{self.SHA}/pulls?per_page=100")
         self.assertTrue(any("#50" in call.args[0] for call in mock_print.call_args_list))
 
     def test_pending_raises_naming_pr_and_labels(self):
@@ -1196,6 +1202,18 @@ class TestAcknowledged(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     land.acknowledged(self.SHA)
                 self.assertIn(self.SHA, str(ctx.exception))
+
+    def test_full_page_raises(self):
+        """Refuse a full page even when it holds the release PR, and accept one entry less."""
+        other = self._pr(number=56, sha="b" * 40)
+        with unittest.mock.patch.object(land, "api", return_value=[self._pr()] + [other] * 99):
+            with self.assertRaisesRegex(SystemExit, "100 or more pull requests"):
+                land.acknowledged(self.SHA)
+        with (
+            unittest.mock.patch.object(land, "api", return_value=[self._pr()] + [other] * 98),
+            unittest.mock.patch("builtins.print"),
+        ):
+            land.acknowledged(self.SHA)
 
     def test_two_prs_raises_naming_prs(self):
         """Reject commit-pulls responses containing more than one matching release PR."""

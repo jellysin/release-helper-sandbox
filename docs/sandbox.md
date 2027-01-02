@@ -52,5 +52,6 @@ the pull request when more than ten pages are all resolved.
 The catalog pull request comes after publication. A later cycle cannot recreate that exact import,
 so the current cycle waits through temporary review blocks and checks for open threads on its last
 poll. It merges only when GitHub reports `CLEAN`. If the block persists, follow the reported thread
-links and finish the existing pull request. The job reserves 30 minutes for API calls in addition
-to polling sleeps, recovery and other steps. Unusually slow responses can still hit the job deadline.
+links and finish the existing pull request. Each of the two jobs reserves 30 minutes for API calls and
+30 minutes for other steps in addition to polling; `prepare` also reserves time for the recovery.
+Unusually slow responses can still hit a job deadline.

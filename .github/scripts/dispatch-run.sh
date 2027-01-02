@@ -6,7 +6,7 @@ usage() {
   echo "usage: $0 WORKFLOW REF [NAME=VALUE ...]" >&2
   exit 2
 }
-[[ $# -ge 2 && -n "$1" && "$1" != */* && -n "$2" ]] || usage
+[[ $# -ge 2 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.ya?ml$ && -n "$2" ]] || usage
 workflow="$1"
 ref="$2"
 shift 2

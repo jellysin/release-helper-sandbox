@@ -475,7 +475,9 @@ def _release_published(tag):
 def unreleased():
     """Report the newest version.txt commit on main when its tag or published release is missing."""
     commit, tag = _head_version()
-    refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}") or []
+    refs = api(f"repos/{REPO}/git/matching-refs/tags/{tag}")
+    if not isinstance(refs, list) or not all(isinstance(item, dict) for item in refs):
+        raise SystemExit(f"malformed tag list for {tag}: {refs!r}")
     tagged = any(item.get("ref") == f"refs/tags/{tag}" for item in refs)
     if tagged and _release_published(tag):
         print(f"{tag} is tagged and published, nothing to recover")
@@ -491,6 +493,8 @@ def _release_pr_for_commit(commit, pulls):
     """Select the unique release-please PR merged as commit from a commit-pulls response."""
     if not isinstance(pulls, list):
         raise SystemExit(f"malformed pull request list for {commit}: {pulls!r}")
+    if len(pulls) >= 100:
+        raise SystemExit(f"100 or more pull requests for {commit}; the list may be cut short")
     matching = [
         pr
         for pr in pulls
@@ -510,7 +514,7 @@ def acknowledged(commit):
     """Verify the single release PR merged as commit carries autorelease: tagged and not pending."""
     if not isinstance(commit, str) or not SHA.fullmatch(commit):
         raise SystemExit(f"invalid release commit SHA: {commit!r}")
-    pr = _release_pr_for_commit(commit, api(f"repos/{REPO}/commits/{commit}/pulls"))
+    pr = _release_pr_for_commit(commit, api(f"repos/{REPO}/commits/{commit}/pulls?per_page=100"))
     raw = pr.get("labels") or []
     labels = sorted(item["name"] for item in raw if isinstance(item, dict) and isinstance(item.get("name"), str))
     if "autorelease: tagged" not in labels or "autorelease: pending" in labels:

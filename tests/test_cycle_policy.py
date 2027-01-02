@@ -2,11 +2,19 @@
 
 import os
 import re
-import shlex
 import subprocess  # nosec B404
 import unittest
 
-from cycle_steps import BASH, ROOT, SCRIPTS, extract_step_run
+from cycle_steps import (
+    BASH,
+    ROOT,
+    SCRIPTS,
+    cycle_steps,
+    extract_step_run,
+    step_dispatches,
+    step_env,
+    step_keys,
+)
 
 FIND_STEP_NAME = "Find a merged release an earlier cycle left without its tag or its publication"
 RECOVER_STEP_NAME = "Recover that release: tag, draft, publication"
@@ -220,92 +228,27 @@ class TestWaitPolicy(unittest.TestCase):
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         self.assertNotRegex(cycle, r"--limit\s+1\b")
 
-    @staticmethod
-    def _cycle_steps(content):
-        """Parse step blocks under cycle.yml into (name, raw_block) pairs."""
-        steps = []
-        current_name, current_lines = None, []
-        for raw in content.splitlines():
-            stripped = raw.strip()
-            if raw.startswith("      - "):
-                if current_name is not None:
-                    steps.append((current_name, "\n".join(current_lines)))
-                if raw.startswith("      - name:"):
-                    current_name = stripped.removeprefix("- name:").strip().strip("'\"")
-                else:
-                    current_name = stripped.removeprefix("- ").strip()
-                current_lines = [raw]
-            elif current_name is not None:
-                current_lines.append(raw)
-        if current_name is not None:
-            steps.append((current_name, "\n".join(current_lines)))
-        return steps
-
-    @staticmethod
-    def _step_env(step_block):
-        """Parse the env mapping of one cycle.yml step block."""
-        env, in_env = {}, False
-        for line in step_block.splitlines()[1:]:
-            if not line.strip() or line.strip().startswith("#"):
-                continue
-            indent = len(line) - len(line.lstrip())
-            if indent == 8:
-                in_env = line.strip() == "env:"
-            elif in_env and indent == 10 and ":" in line:
-                key, value = line.strip().split(":", 1)
-                env[key.strip()] = value.strip()
-        return env
-
-    @staticmethod
-    def _step_keys(step_block):
-        """Return only keys declared at the eight-space step level."""
-        keys = {}
-        for line in step_block.splitlines():
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if len(line) - len(line.lstrip()) != 8 or ":" not in line:
-                continue
-            key, value = line.strip().split(":", 1)
-            keys[key.strip()] = value.strip()
-        return keys
-
-    @staticmethod
-    def _step_dispatches(step_block):
-        """Extract parsed (workflow, ref, inputs) tuples for dispatch-run.sh lines in a step."""
-        calls = []
-        for line in step_block.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if "dispatch-run.sh" in stripped:
-                tokens = shlex.split(stripped)
-                if tokens[:1] != [".github/scripts/dispatch-run.sh"] or len(tokens) < 3:
-                    calls.append(("INVALID", stripped, ()))
-                else:
-                    calls.append((tokens[1], tokens[2], tuple(tokens[3:])))
-        return tuple(calls)
-
     @classmethod
     def _validate_cycle_dispatches(cls, content):
         """Validate all six dispatch-run.sh calls, their step env mappings, and absence of gh workflow run."""
         errors = []
         if re.search(r"\bgh\s+workflow\s+run\b", content):
             errors.append("plain gh workflow run present")
-        steps = cls._cycle_steps(content)
+        steps = cycle_steps(content)
         by_name = dict(steps)
         expected_names = {name for name, _, _ in EXPECTED_DISPATCHES}
         for name, block in steps:
-            dispatches = cls._step_dispatches(block)
+            dispatches = step_dispatches(block)
             if dispatches and name not in expected_names:
                 errors.append(f"unexpected dispatch in {name}")
         for name, expected_env, expected_calls in EXPECTED_DISPATCHES:
             if name not in by_name:
                 errors.append(f"missing step {name}")
                 continue
-            actual_env = cls._step_env(by_name[name])
+            actual_env = step_env(by_name[name])
             if actual_env != expected_env:
                 errors.append(f"{name}: env {actual_env} != {expected_env}")
-            actual_calls = cls._step_dispatches(by_name[name])
+            actual_calls = step_dispatches(by_name[name])
             if actual_calls != expected_calls:
                 errors.append(f"{name}: dispatches {actual_calls} != {expected_calls}")
         return errors
@@ -353,10 +296,10 @@ class TestWaitPolicy(unittest.TestCase):
         errors = []
         for name, expected_keys, expected_env, expected_run in RECOVERY_EXACT_LINES:
             block = by_name[name]
-            keys = cls._step_keys(block)
+            keys = step_keys(block)
             if keys != expected_keys:
                 errors.append(f"{name}: step keys {keys} != {expected_keys}")
-            env = cls._step_env(block)
+            env = step_env(block)
             if env != expected_env:
                 errors.append(f"{name}: env {env} != {expected_env}")
             if expected_run:
@@ -371,37 +314,36 @@ class TestWaitPolicy(unittest.TestCase):
         return errors
 
     @staticmethod
-    def _misplaced_tolerance(steps):
-        """Name steps that carry continue-on-error anywhere but at the step level or in a comment."""
-        errors = []
-        for name, block in steps:
-            for line in block.splitlines():
-                if "continue-on-error" not in line or line.lstrip().startswith("#"):
-                    continue
-                if not line.startswith("        continue-on-error: "):
-                    errors.append(f"{name}: misplaced continue-on-error text")
-        return errors
+    def _misplaced_tolerance(content):
+        """Name lines that carry continue-on-error anywhere but at the step level or in a comment."""
+        return [
+            f"line {number}: misplaced continue-on-error text"
+            for number, line in enumerate(content.splitlines(), 1)
+            if "continue-on-error" in line
+            and not line.lstrip().startswith("#")
+            and not line.startswith("        continue-on-error: ")
+        ]
 
     @classmethod
     def _validate_cycle_recovery(cls, content):
         """Return policy violations for cycle.yml unreleased, recover, acknowledged, and final steps."""
-        steps = cls._cycle_steps(content)
+        steps = cycle_steps(content)
         names = [name for name, _ in steps]
         by_name = dict(steps)
         if not all(name in by_name for name in RECOVERY_STEP_ORDER):
             return ["missing expected cycle step"]
         errors = cls._recovery_step_errors(content, by_name)
-        continue_steps = [name for name, block in steps if "continue-on-error" in cls._step_keys(block)]
+        continue_steps = [name for name, block in steps if "continue-on-error" in step_keys(block)]
         if continue_steps != [FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME]:
             errors.append(f"unexpected continue-on-error steps: {continue_steps}")
-        errors += cls._misplaced_tolerance(steps)
+        errors += cls._misplaced_tolerance(content)
         indices = [names.index(name) for name in RECOVERY_STEP_ORDER]
         if indices != sorted(indices):
             errors.append("cycle steps out of order")
         if names.index(PREP_STOP_STEP_NAME) != names.index(LAND_STEP_NAME) + 1:
             errors.append("preparation failure step must immediately follow the cycle change")
         prepare, _ = content.split("\n  cycle:\n")
-        if cls._cycle_steps(prepare)[-1][0] != PREP_STOP_STEP_NAME:
+        if cycle_steps(prepare)[-1][0] != PREP_STOP_STEP_NAME:
             errors.append("preparation failure step must be last in prepare")
         if names[-2:] != [ACKNOWLEDGED_STEP_NAME, FAIL_STEP_NAME]:
             errors.append("acknowledged and failure steps must be the final two steps in order")
@@ -411,7 +353,7 @@ class TestWaitPolicy(unittest.TestCase):
         """Verify continue-on-error, conditions, and step placement, and reject planted mutations."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         self.assertEqual(self._validate_cycle_recovery(cycle), [])
-        by_name = dict(self._cycle_steps(cycle))
+        by_name = dict(cycle_steps(cycle))
         for step_name in (FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
             dropped = cycle.replace(
                 by_name[step_name],
@@ -450,7 +392,7 @@ class TestWaitPolicy(unittest.TestCase):
     def test_cycle_recovery_rejects_misplaced_step_keys(self):
         """Reject tolerant and conditional keys moved into a step's environment."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
-        by_name = dict(self._cycle_steps(cycle))
+        by_name = dict(cycle_steps(cycle))
         for name in (FIND_STEP_NAME, RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
             with self.subTest(name=name, key="continue-on-error"):
                 block = by_name[name].replace("        continue-on-error: true\n", "", 1)
@@ -465,10 +407,15 @@ class TestWaitPolicy(unittest.TestCase):
                 self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
         for name in (RECOVER_STEP_NAME, ACKNOWLEDGED_STEP_NAME):
             with self.subTest(name=name, key="if"):
-                condition = self._step_keys(by_name[name])["if"]
+                condition = step_keys(by_name[name])["if"]
                 block = by_name[name].replace(f"        if: {condition}\n", "", 1)
                 block = block.replace("        env:\n", f"        env:\n          if: {condition}\n", 1)
                 mutated = cycle.replace(by_name[name], block, 1)
+                self.assertNotEqual(mutated, cycle)
+                self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
+        for job in ("prepare", "cycle"):
+            with self.subTest(job=job, key="continue-on-error"):
+                mutated = cycle.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
                 self.assertNotEqual(mutated, cycle)
                 self.assertNotEqual(self._validate_cycle_recovery(mutated), [])
         with self.subTest(name=RECOVER_STEP_NAME, key="quoted script text"):
@@ -483,7 +430,7 @@ class TestWaitPolicy(unittest.TestCase):
         """Reject weakened preparation diagnostics or a diagnostic moved to cycle."""
         cycle = (ROOT / ".github" / "workflows" / "cycle.yml").read_text(encoding="utf-8")
         prepare, cycle_job = cycle.split("\n  cycle:\n")
-        block = dict(self._cycle_steps(prepare))[PREP_STOP_STEP_NAME]
+        block = dict(cycle_steps(prepare))[PREP_STOP_STEP_NAME]
         mutations = (
             ("failure() || cancelled()", "failure()"),
             ("failure() || cancelled()", "always()"),
